@@ -53,6 +53,29 @@ fn commonmark_0312_conformance() {
     } else {
         println!("CommonMark 0.31.2: {passed}/{tested} (провалено: {failed:?})");
     }
+    if std::env::var("MD2ANSI_REPORT").is_ok() {
+        let all = spec();
+        let mut by_section: Vec<(String, usize, usize)> = Vec::new();
+        for ex in &all {
+            if is_skipped(ex) {
+                continue;
+            }
+            let ok = !failed.contains(&ex.n);
+            match by_section.iter_mut().find(|(s, _, _)| s == &ex.section) {
+                Some(e) => {
+                    e.1 += 1;
+                    if ok {
+                        e.2 += 1;
+                    }
+                }
+                None => by_section.push((ex.section.clone(), 1, usize::from(ok))),
+            }
+        }
+        println!("-- по секциям (пройдено/всего):");
+        for (s, total, ok) in by_section {
+            println!("   {ok:>3}/{total:<3} {s}");
+        }
+    }
     assert_eq!(passed, tested, "проваленные примеры: {failed:?}");
 }
 
@@ -63,5 +86,39 @@ fn all_652_examples_render_without_panic() {
     let all = spec();
     for ex in &all {
         let _ = md2ansi::parse_markdown(&ex.md);
+    }
+}
+
+/// Отладка одного примера: MD2ANSI_EXAMPLE=42 cargo test --test spec debug_example
+/// печатает вход, ожидание и фактический вывод.
+#[test]
+fn debug_example() {
+    let num: u32 = match std::env::var("MD2ANSI_EXAMPLE") {
+        Ok(v) => v.parse().expect("MD2ANSI_EXAMPLE — номер примера"),
+        Err(_) => return,
+    };
+    let ex = spec().into_iter().find(|e| e.n == num).expect("пример найден");
+    let got = md2ansi::parse_markdown(&ex.md);
+    println!("== пример {} ({})\n-- md   = {:?}", ex.n, ex.section, ex.md);
+    println!("-- html = {:?}", ex.html);
+    println!("-- got  = {:?}", got);
+    println!("-- совпало: {}", got == ex.html);
+}
+
+/// Список проваленных примеров с секциями: MD2ANSI_FAILS=1 cargo test --test spec list_fails
+#[test]
+fn list_fails() {
+    if std::env::var("MD2ANSI_FAILS").is_err() {
+        return;
+    }
+    let all = spec();
+    for ex in &all {
+        if is_skipped(ex) {
+            continue;
+        }
+        let got = md2ansi::parse_markdown(&ex.md);
+        if got != ex.html {
+            println!("{} [{}] {:?} → {:?}≠{:?}", ex.n, ex.section, ex.md, got, ex.html);
+        }
     }
 }

@@ -8,11 +8,11 @@
 
 mod blocks;
 mod entities;
+mod inline;
+mod parser;
 mod tabs;
 mod unipunct;
 mod util;
 
-pub fn parse_markdown(_text: &str) -> String {
-    // Заглушка M0: заполнится портом блоков/инлайнов (M2–M4).
-    String::new()
-}
+pub use parser::parse_markdown;
+pub use parser::MdParser;
