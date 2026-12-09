@@ -2,7 +2,7 @@
 //! раскладка с переносом по ширине терминала → ANSI. Фаза 1 строит блоки,
 //! фаза 2 рендерит с учётом профиля цвета, OSC 8 и ширины.
 
-use crate::ansi::{osc8_open, sgr_open, OSC8_CLOSE, Profile, Style, RESET};
+use crate::ansi::{osc8_open, sgr_open, Profile, Style, OSC8_CLOSE, RESET};
 use crate::html_events::{tokenize, Ev, Tag};
 use crate::width::str_width;
 
@@ -31,13 +31,25 @@ struct Run {
     br: bool,
 }
 
+#[allow(dead_code)] // lang — задел под бейдж языка в блоке кода
 enum Block {
     Head(u8, Vec<Run>),
     Para(Vec<Run>),
-    Code { lang: Option<String>, text: String },
+    Code {
+        lang: Option<String>,
+        text: String,
+    },
     Quote(Vec<Block>),
-    List { ordered: bool, start: u64, items: Vec<Vec<Block>> },
-    Table { aligns: Vec<Align>, head: Vec<Vec<Run>>, rows: Vec<Vec<Vec<Run>>> },
+    List {
+        ordered: bool,
+        start: u64,
+        items: Vec<Vec<Block>>,
+    },
+    Table {
+        aligns: Vec<Align>,
+        head: Vec<Vec<Run>>,
+        rows: Vec<Vec<Vec<Run>>>,
+    },
     Rule,
 }
 
@@ -47,7 +59,11 @@ enum Frame {
     Root(Vec<Block>),
     Quote(Vec<Block>),
     Li(Vec<Block>),
-    List { ordered: bool, start: u64, items: Vec<Vec<Block>> },
+    List {
+        ordered: bool,
+        start: u64,
+        items: Vec<Vec<Block>>,
+    },
 }
 
 struct TableBuild {
@@ -110,12 +126,10 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 Tag::Hr => push_block(&mut stack, Block::Rule),
                 Tag::Strong => style_stack.push(Style::default().with_bold()),
                 Tag::Em => style_stack.push(Style::default().with_italic()),
-                Tag::Del => {
-                    style_stack.push(Style {
-                        strike: true,
-                        ..Style::default()
-                    })
-                }
+                Tag::Del => style_stack.push(Style {
+                    strike: true,
+                    ..Style::default()
+                }),
                 Tag::Code => style_stack.push(Style::code_span()),
                 Tag::A => {
                     style_stack.push(Style::link());
@@ -123,7 +137,11 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 }
                 Tag::Img => {
                     let alt = attrs.alt.clone().unwrap_or_default();
-                    let label = if alt.is_empty() { "[img]".to_string() } else { format!("[img: {alt}]") };
+                    let label = if alt.is_empty() {
+                        "[img]".to_string()
+                    } else {
+                        format!("[img: {alt}]")
+                    };
                     let mut base = cur_runs!();
                     base.st = Style::image();
                     base.text = label;
@@ -214,7 +232,12 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                     }
                 }
                 Tag::Ul | Tag::Ol => {
-                    if let Some(Frame::List { ordered, start, items }) = stack.pop() {
+                    if let Some(Frame::List {
+                        ordered,
+                        start,
+                        items,
+                    }) = stack.pop()
+                    {
                         push_block(
                             &mut stack,
                             Block::List {
@@ -254,7 +277,7 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                     }
                 }
                 Tag::Pre => {}
-                Tag::Br | Tag::Hr | Tag::Img | Tag::Code => {}
+                Tag::Br | Tag::Hr | Tag::Img => {}
             },
             Ev::CodeBlock { lang, text } => {
                 flush_pending_para(&mut pending, &mut stack);
@@ -279,7 +302,6 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
         _ => Vec::new(),
     }
 }
-
 
 /// Pending-инлайны принадлежат ближайшему открытому контейнеру: при входе
 /// в новый фрейм незакрытый абзац закрывается в текущем.
@@ -308,7 +330,9 @@ fn push_block(stack: &mut [Frame], b: Block) {
             return;
         }
         // Frame::List пропускаем — блок уходит в ближайший контейнер-приёмник
-        let Frame::List { .. } = f else { unreachable!() };
+        let Frame::List { .. } = f else {
+            unreachable!()
+        };
     }
 }
 
@@ -321,7 +345,13 @@ pub fn render(html: &str, opts: &RenderOpts) -> String {
     out
 }
 
-fn render_blocks(blocks: &[Block], opts: &RenderOpts, base: Style, indent: usize, out: &mut String) {
+fn render_blocks(
+    blocks: &[Block],
+    opts: &RenderOpts,
+    base: Style,
+    indent: usize,
+    out: &mut String,
+) {
     let mut first = true;
     for b in blocks {
         if !first {
@@ -360,7 +390,13 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
         Block::Code { text, .. } => {
             // код не переносится никогда
             for l in text.strip_suffix('\n').unwrap_or(text).split('\n') {
-                push_styled(out, l, &merge_style(base, Style::code_block()), opts, indent + 4);
+                push_styled(
+                    out,
+                    l,
+                    &merge_style(base, Style::code_block()),
+                    opts,
+                    indent + 4,
+                );
             }
             if text.strip_suffix('\n').unwrap_or(text).is_empty() {
                 // пустой блок кода — одна пустая строка с отступом
@@ -374,7 +410,13 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                 ..*opts
             };
             let mut buf = String::new();
-            render_blocks(blocks, &inner_opts, merge_style(base, Style::quote()), 0, &mut buf);
+            render_blocks(
+                blocks,
+                &inner_opts,
+                merge_style(base, Style::quote()),
+                0,
+                &mut buf,
+            );
             let prefix = if opts.profile == Profile::Plain {
                 "> "
             } else {
@@ -394,15 +436,19 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                 out.push('\n');
             }
         }
-        Block::List { ordered, start, items } => {
+        Block::List {
+            ordered,
+            start,
+            items,
+        } => {
             let loose = items.iter().any(|it| {
                 it.iter()
                     .filter(|b| matches!(b, Block::Para(_) | Block::Head(..)))
                     .count()
                     > 1
             });
-            let mut num = *start;
-            for it in items {
+            for (idx, it) in items.iter().enumerate() {
+                let num = *start + idx as u64;
                 let marker = if *ordered {
                     format!("{num}. ")
                 } else if opts.profile == Profile::Plain {
@@ -410,7 +456,6 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                 } else {
                     "• ".to_string()
                 };
-                num += 1;
                 let mw = str_width(&marker);
                 let mut marker_line = String::new();
                 marker_line.push_str(&" ".repeat(indent));
@@ -464,7 +509,7 @@ fn render_table(
     head: &[Vec<Run>],
     rows: &[Vec<Vec<Run>>],
     opts: &RenderOpts,
-    base: Style,
+    _base: Style,
     indent: usize,
     out: &mut String,
 ) {
@@ -536,7 +581,12 @@ fn render_table(
         out.push_str(&hline('┌', '┬', '┐'));
         out.push('\n');
         let head_cells: Vec<Vec<Vec<Run>>> = (0..ncols)
-            .map(|ci| cell_lines(head.get(ci).map(|v| v.as_slice()).unwrap_or(&[]), widths[ci]))
+            .map(|ci| {
+                cell_lines(
+                    head.get(ci).map(|v| v.as_slice()).unwrap_or(&[]),
+                    widths[ci],
+                )
+            })
             .collect();
         emit_box_row(out, &head_cells, &widths, &align_of_col, opts, indent, true);
         out.push_str(&hline('├', '┼', '┤'));
@@ -555,7 +605,12 @@ fn render_table(
         out.push('\n');
     } else {
         let head_cells: Vec<Vec<Vec<Run>>> = (0..ncols)
-            .map(|ci| cell_lines(head.get(ci).map(|v| v.as_slice()).unwrap_or(&[]), widths[ci]))
+            .map(|ci| {
+                cell_lines(
+                    head.get(ci).map(|v| v.as_slice()).unwrap_or(&[]),
+                    widths[ci],
+                )
+            })
             .collect();
         emit_box_row(out, &head_cells, &widths, &align_of_col, opts, indent, true);
         for r in rows {
@@ -589,9 +644,12 @@ fn emit_box_row(
             out.push('│');
             out.push_str(RESET);
         }
-        for ci in 0..ncols {
-            let w = widths[ci];
-            let cl = cells.get(ci).and_then(|c| c.get(li)).cloned().unwrap_or_default();
+        for (ci, w) in widths.iter().enumerate() {
+            let cl = cells
+                .get(ci)
+                .and_then(|c| c.get(li))
+                .cloned()
+                .unwrap_or_default();
             let text_w: usize = cl.iter().map(|r| str_width(&r.text)).sum();
             let (pad_l, pad_r) = match aligns(ci) {
                 Align::Left => (0, w.saturating_sub(text_w)),
@@ -603,7 +661,15 @@ fn emit_box_row(
             };
             let mut line = String::new();
             line.push_str(&" ".repeat(pad_l));
-            line.push_str(&render_line_seg(&cl, opts, if head_row { Style::default().with_bold() } else { Style::default() }));
+            line.push_str(&render_line_seg(
+                &cl,
+                opts,
+                if head_row {
+                    Style::default().with_bold()
+                } else {
+                    Style::default()
+                },
+            ));
             line.push_str(&" ".repeat(pad_r));
             if plain {
                 out.push_str(&line);
@@ -703,7 +769,11 @@ fn emit_line_into(out: &mut String, atoms: &[Run], base: Style, opts: &RenderOpt
 fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
     // атомы: слова (без пробелов) с клеем для ссылочных хвостов
     enum Tok {
-        Word { text: String, st: Style, link: Option<String> },
+        Word {
+            text: String,
+            st: Style,
+            link: Option<String>,
+        },
         Br,
     }
     let mut toks: Vec<Tok> = Vec::new();
@@ -753,7 +823,10 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
                 if let Some(href) = &link {
                     // mailto-префикс не делает адрес «другим» — подсказка не нужна
                     let mailto_same = href == &format!("mailto:{text}");
-                    if !(opts.osc8 && opts.profile != Profile::Plain) && href != &text && !mailto_same {
+                    if !(opts.osc8 && opts.profile != Profile::Plain)
+                        && href != &text
+                        && !mailto_same
+                    {
                         pieces.push((text.clone(), st, Some(href.clone()), false));
                         let hint = if opts.profile == Profile::Plain {
                             format!(" <{href}>")

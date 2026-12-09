@@ -50,7 +50,7 @@ fn structural_marker_len(s: &str) -> Option<usize> {
         r += 1;
     }
     // \d{1,9}: если цифр больше 9, любая попытка упирается в цифру — совпадения нет
-    if r >= 1 && r <= 9 && matches!(b.get(r), Some(b'.' | b')')) {
+    if (1..=9).contains(&r) && matches!(b.get(r), Some(b'.' | b')')) {
         return Some(r + 1);
     }
     None
@@ -61,7 +61,7 @@ fn expand_uncached(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut col: usize = 0;
     let mut i: usize = 0;
-    let mut struct_zone = true;
+    let struct_zone = true;
     while i < b.len() {
         let c = b[i];
         if c == b' ' {
@@ -93,7 +93,8 @@ fn expand_uncached(line: &str) -> String {
                 i += len;
                 continue;
             }
-            struct_zone = false;
+            // структурная зона кончилась; хвост копируется дословно (как в JS,
+            // где присваивание struct=false тоже не читается)
         }
         out.push_str(&line[i..]);
         return out;
@@ -108,7 +109,10 @@ mod tests {
     #[test]
     fn structural_expansion() {
         // '>' продолжает зону, таб после него — до стопки
-        assert_eq!(expand_uncached(">\tfoo\tbar"), ">\u{20}\u{20}\u{20}foo\tbar");
+        assert_eq!(
+            expand_uncached(">\tfoo\tbar"),
+            ">\u{20}\u{20}\u{20}foo\tbar"
+        );
         // маркер списка: '-' структурный, после пробела таб-стопка (кол 2 → 2 пробела)
         assert_eq!(expand_uncached("- \tfoo"), "- \u{20}\u{20}foo");
         // 4 пробела + таб: колонка 4, таб → 4 пробела

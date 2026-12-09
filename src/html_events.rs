@@ -46,7 +46,10 @@ pub enum Ev {
     /// экранированный текст (&amp; &lt; &gt; &quot;)
     Text(String),
     /// <pre><code[ class="language-X"]>…</code></pre>
-    CodeBlock { lang: Option<String>, text: String },
+    CodeBlock {
+        lang: Option<String>,
+        text: String,
+    },
 }
 
 fn tag_name(s: &str) -> Option<(Tag, usize)> {
@@ -65,7 +68,14 @@ fn tag_name(s: &str) -> Option<(Tag, usize)> {
             None
         }
     };
-    for (n, lvl) in [("h1", 1), ("h2", 2), ("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
+    for (n, lvl) in [
+        ("h1", 1),
+        ("h2", 2),
+        ("h3", 3),
+        ("h4", 4),
+        ("h5", 5),
+        ("h6", 6),
+    ] {
         if read(n).is_some() {
             return Some((Tag::H(lvl), n.len()));
         }
@@ -242,7 +252,7 @@ pub fn tokenize(html: &str) -> Vec<Ev> {
 fn parse_code_block(html: &str, start: usize) -> (Option<Ev>, usize) {
     let b = html.as_bytes();
     let mut i = start + 4; // после "<pre"
-    // '>'
+                           // '>'
     let Some(gt) = html[i..].find('>') else {
         return (None, start);
     };
@@ -291,10 +301,7 @@ mod tests {
 
     #[test]
     fn basic_stream() {
-        assert_eq!(
-            tags("<p>a &amp; b</p>"),
-            vec!["S(P)", "T(a & b)", "E(P)"]
-        );
+        assert_eq!(tags("<p>a &amp; b</p>"), vec!["S(P)", "T(a & b)", "E(P)"]);
         assert_eq!(
             tags("<h1>Заголовок</h1>"),
             vec!["S(H(1))", "T(Заголовок)", "E(H(1))"]

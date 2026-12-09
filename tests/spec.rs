@@ -9,7 +9,9 @@ mod support;
 use support::json::parse_examples;
 
 const HTML_SECTIONS: [&str; 2] = ["HTML blocks", "Raw HTML"];
-const EXCLUDED: [u32; 15] = [21, 31, 201, 308, 309, 344, 475, 476, 477, 491, 494, 524, 536, 642, 643];
+const EXCLUDED: [u32; 15] = [
+    21, 31, 201, 308, 309, 344, 475, 476, 477, 491, 494, 524, 536, 642, 643,
+];
 
 fn spec() -> Vec<support::json::SpecExample> {
     parse_examples(include_str!("commonmark-spec.json")).expect("spec json разбирается")
@@ -97,7 +99,10 @@ fn debug_example() {
         Ok(v) => v.parse().expect("MD2ANSI_EXAMPLE — номер примера"),
         Err(_) => return,
     };
-    let ex = spec().into_iter().find(|e| e.n == num).expect("пример найден");
+    let ex = spec()
+        .into_iter()
+        .find(|e| e.n == num)
+        .expect("пример найден");
     let got = md2ansi::parse_markdown(&ex.md);
     println!("== пример {} ({})\n-- md   = {:?}", ex.n, ex.section, ex.md);
     println!("-- html = {:?}", ex.html);
@@ -118,7 +123,10 @@ fn list_fails() {
         }
         let got = md2ansi::parse_markdown(&ex.md);
         if got != ex.html {
-            println!("{} [{}] {:?} → {:?}≠{:?}", ex.n, ex.section, ex.md, got, ex.html);
+            println!(
+                "{} [{}] {:?} → {:?}≠{:?}",
+                ex.n, ex.section, ex.md, got, ex.html
+            );
         }
     }
 }

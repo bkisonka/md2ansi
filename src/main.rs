@@ -10,8 +10,8 @@ use std::io::{IsTerminal, Read, Write};
 
 use md2ansi::ansi::{sgr_open, ColorMode, Profile, Style, RESET};
 use md2ansi::lint::{lint, LintIssue};
-use md2ansi::MdParser;
 use md2ansi::render_terminal::{render, RenderOpts};
+use md2ansi::MdParser;
 
 const VERSION: &str = concat!(
     "md2ansi ",
@@ -99,14 +99,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--width" => {
                 i += 1;
                 let v = args.get(i).ok_or("--width требует число")?;
-                out.width = Some(v.parse().map_err(|_| format!("--width: плохое число «{v}»"))?);
+                out.width = Some(
+                    v.parse()
+                        .map_err(|_| format!("--width: плохое число «{v}»"))?,
+                );
             }
             "--no-wrap" => out.no_wrap = true,
             "--color" => {
                 i += 1;
                 let v = args.get(i).ok_or("--color требует режим")?;
                 out.color = Some(
-                    ColorMode::parse(v).ok_or_else(|| format!("--color: неизвестный режим «{v}»"))?,
+                    ColorMode::parse(v)
+                        .ok_or_else(|| format!("--color: неизвестный режим «{v}»"))?,
                 );
             }
             "--osc8" => out.osc8 = true,

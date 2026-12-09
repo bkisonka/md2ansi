@@ -9,7 +9,9 @@ use std::cell::RefCell;
 
 use crate::inline::render_inline;
 use crate::tabs::Tabs;
-use crate::util::{contains_unescaped_bracket, esc, is_blank_line, js_trim, normalize_label, unescape_string};
+use crate::util::{
+    contains_unescaped_bracket, esc, is_blank_line, js_trim, normalize_label, unescape_string,
+};
 
 /// Маркер «строка попала в блок ленивым продолжением абзаца»: по спеке такая
 /// строка — только текст; setext-подчёркиванием или блоком она стать не может.
@@ -208,7 +210,7 @@ fn match_atx_empty(l: &str) -> Option<usize> {
 
 /// ATX-заголовок, форма 2 (md-editor.js:920):
 /// /^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/ — ленивое содержимое.
-fn match_atx_content<'l>(l: &'l str) -> Option<(usize, &'l str)> {
+fn match_atx_content(l: &str) -> Option<(usize, &str)> {
     let b = l.as_bytes();
     let hashes_end = atx_hashes(l)?;
     let mut k = hashes_end;
@@ -345,7 +347,7 @@ pub fn para_open_after(l: &str) -> bool {
 /// Прерыватели (md-editor.js:691–707): блок кода с отступом прервать абзац не
 /// может; нумерованный список — только со стартовым номером 1; маркированный —
 /// только непустым пунктом.
-pub fn interrupts_non_list(l: &str, next: Option<&str>, tabs: &Tabs) -> bool {
+pub fn interrupts_non_list(l: &str, next: Option<&str>) -> bool {
     if fence_at(l).is_some() {
         return true;
     }
@@ -412,8 +414,8 @@ fn ordered1_interrupt(l: &str) -> bool {
     }
 }
 
-pub fn interrupts_paragraph(l: &str, next: Option<&str>, tabs: &Tabs) -> bool {
-    if interrupts_non_list(l, next, tabs) {
+pub fn interrupts_paragraph(l: &str, next: Option<&str>) -> bool {
+    if interrupts_non_list(l, next) {
         return true;
     }
     if bullet_interrupt(l) {
@@ -626,7 +628,12 @@ fn scan_link_def(s: &str) -> Option<LinkDefScan> {
         newlines += 1;
     }
     let lines = newlines + if k >= b.len() { 1 } else { 0 };
-    Some(LinkDefScan { label, dest, title, lines })
+    Some(LinkDefScan {
+        label,
+        dest,
+        title,
+        lines,
+    })
 }
 
 /// peelLinkDefs: первое определение метки выигрывает (по спеке).
@@ -639,7 +646,13 @@ pub fn peel_link_defs(lines: &[String], refs: &mut Refs) -> usize {
         };
         let id = normalize_label(&d.label);
         if !id.is_empty() && !refs.map.contains_key(&id) {
-            refs.map.insert(id, RefDef { url: d.dest, title: d.title });
+            refs.map.insert(
+                id,
+                RefDef {
+                    url: d.dest,
+                    title: d.title,
+                },
+            );
         }
         n += d.lines;
     }
@@ -674,7 +687,11 @@ pub fn fence_at(line: &str) -> Option<Fence> {
                 while matches!(b.get(k), Some(b' ' | b'\t')) {
                     k += 1;
                 }
-                return Some(Fence { ch: b'`', len: n, info: line[k..].to_string() });
+                return Some(Fence {
+                    ch: b'`',
+                    len: n,
+                    info: line[k..].to_string(),
+                });
             }
             None
         }
@@ -688,7 +705,11 @@ pub fn fence_at(line: &str) -> Option<Fence> {
                 while matches!(b.get(k), Some(b' ' | b'\t')) {
                     k += 1;
                 }
-                return Some(Fence { ch: b'~', len: n, info: line[k..].to_string() });
+                return Some(Fence {
+                    ch: b'~',
+                    len: n,
+                    info: line[k..].to_string(),
+                });
             }
             None
         }
@@ -803,8 +824,6 @@ struct ItemHead {
     indent_chars: usize,
     /// m[2]: маркер
     marker: String,
-    /// есть ли группа ([ \t]+(.*))
-    has_ws_group: bool,
     /// пробельный прогон после маркера (в JS — m[3] без m[4], то есть [ \t]+)
     tail: String,
     /// m[4]: содержимое после пробельного прогона
@@ -830,7 +849,7 @@ fn item_head(ex: &str) -> Option<ItemHead> {
             while r < b.len() && b[r].is_ascii_digit() {
                 r += 1;
             }
-            if r >= 1 && r <= 9 && matches!(b.get(r), Some(b'.' | b')')) {
+            if (1..=9).contains(&r) && matches!(b.get(r), Some(b'.' | b')')) {
                 r + 1
             } else {
                 return None;
@@ -844,7 +863,6 @@ fn item_head(ex: &str) -> Option<ItemHead> {
         None => Some(ItemHead {
             indent_chars,
             marker,
-            has_ws_group: false,
             tail: String::new(),
             rest: None,
         }),
@@ -857,7 +875,6 @@ fn item_head(ex: &str) -> Option<ItemHead> {
             Some(ItemHead {
                 indent_chars,
                 marker,
-                has_ws_group: true,
                 tail: ex[after..ws_end].to_string(),
                 rest: Some(ex[ws_end..].to_string()),
             })
@@ -912,10 +929,19 @@ fn starts_block_tag(body: &str) -> bool {
     }
     let rest = &b[1..];
     let boundary = |s: &[u8]| -> bool {
-        matches!(s.first(), Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r'))
+        matches!(
+            s.first(),
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        )
     };
     for name in [
-        &b"ul"[..], &b"ol"[..], &b"blockquote"[..], &b"pre"[..], &b"hr"[..], &b"table"[..], &b"p"[..],
+        &b"ul"[..],
+        &b"ol"[..],
+        &b"blockquote"[..],
+        &b"pre"[..],
+        &b"hr"[..],
+        &b"table"[..],
+        &b"p"[..],
     ] {
         if rest.starts_with(name) && boundary(&rest[name.len()..]) {
             return true;
@@ -953,14 +979,18 @@ fn parse_list(
     } else {
         0
     };
-    let bullet_ch = if ordered { String::new() } else { h.marker.clone() };
+    let bullet_ch = if ordered {
+        String::new()
+    } else {
+        h.marker.clone()
+    };
     let ordered_delim = if ordered { h.marker.as_bytes()[1] } else { 0 };
     // Правило спеки: 4+ пробела после маркера — содержимое с отступом маркер+1,
     // лишние пробелы остаются частью содержимого (могут начать блок кода).
     // afterMarker = длина пробельного прогона (в JS — m[3].length − m[4].length)
     let after_of = |hm: &ItemHead| -> usize { hm.tail.chars().count() };
     let after_marker = after_of(&h);
-    let content_col =
+    let _content_col =
         h.indent_chars + h.marker.chars().count() + if after_marker > 4 { 1 } else { after_marker };
     let mut items: Vec<ListItem> = Vec::new();
     let mut cur: Option<ListItem> = None;
@@ -1037,7 +1067,9 @@ fn parse_list(
         }
         // новый пункт того же списка: маркер с отступом до 3 пробелов
         // (спека #295: пункты одного списка могут иметь разный отступ)
-        let is_ord = m.as_ref().map(|hm| hm.marker.bytes().any(|c| c.is_ascii_digit()));
+        let is_ord = m
+            .as_ref()
+            .map(|hm| hm.marker.bytes().any(|c| c.is_ascii_digit()));
         let marker_at_level = m.is_some() && indent <= 3;
         let same_type = match (&m, cur.as_ref()) {
             (Some(hm), Some(_c)) => {
@@ -1052,7 +1084,7 @@ fn parse_list(
             // строка-прерыватель на уровне списка завершает список раньше,
             // чем станет похожа на пункт
             let next = next_ex(tabs, lines, i);
-            if interrupts_non_list(&ex, next.as_deref(), tabs) {
+            if interrupts_non_list(&ex, next.as_deref()) {
                 break;
             }
             // пустые строки непосредственно перед новым пунктом делают список
@@ -1060,7 +1092,7 @@ fn parse_list(
             if gap_blank {
                 loose = true;
             }
-            deep_block = false;
+            // deep_block переустанавливается ниже по первому содержимому пункта
             open_fence = None;
             gap_blank = false;
             if let Some(old) = cur.take() {
@@ -1098,19 +1130,20 @@ fn parse_list(
         // ленивое продолжение: строка-маркер на уровне списка ленивой быть не
         // может — она либо продолжает список, либо разрывает его (напр. «3)»
         // после «2.»)
-        if cur.is_some() && para_open && !marker_at_level {
+        if para_open && !marker_at_level {
             let next = next_ex(tabs, lines, i);
-            if !interrupts_paragraph(&ex, next.as_deref(), tabs) {
-                let c = cur.as_mut().unwrap();
-                c.content.push(if ex.starts_with(LAZY_MARK) {
-                    ex.clone()
-                } else {
-                    format!("{LAZY_MARK}{ex}")
-                });
-                c.origin.push(origin_at(ctx, i));
-                c.kinds.push(Kind::Text);
-                i += 1;
-                continue;
+            if !interrupts_paragraph(&ex, next.as_deref()) {
+                if let Some(c) = cur.as_mut() {
+                    c.content.push(if ex.starts_with(LAZY_MARK) {
+                        ex.clone()
+                    } else {
+                        format!("{LAZY_MARK}{ex}")
+                    });
+                    c.origin.push(origin_at(ctx, i));
+                    c.kinds.push(Kind::Text);
+                    i += 1;
+                    continue;
+                }
             }
         }
         break;
@@ -1127,12 +1160,16 @@ fn parse_list(
             if !matches!(kind, Kind::Blank | Kind::Deep) {
                 continue;
             }
-            let prev = it.content[..b].iter().any(|x| !js_trim(x).is_empty());
+            let _prev = it.content[..b].iter().any(|x| !js_trim(x).is_empty());
             let after = it.content[b + 1..].iter().find(|x| !js_trim(x).is_empty());
             let Some(after) = after else {
                 continue;
             };
-            let starts_nonspace = after.chars().next().map(|c| !crate::util::is_js_ws(c)).unwrap_or(false);
+            let starts_nonspace = after
+                .chars()
+                .next()
+                .map(|c| !crate::util::is_js_ws(c))
+                .unwrap_or(false);
             if kind == Kind::Blank || starts_nonspace {
                 loose = true;
                 break 'outer;
@@ -1142,7 +1179,12 @@ fn parse_list(
     let mut inner_parts: Vec<String> = Vec::new();
     for it in &mut items {
         // хвостовые пустые строки пункта не рендерятся
-        while it.content.last().map(|l| js_trim(l).is_empty()).unwrap_or(false) {
+        while it
+            .content
+            .last()
+            .map(|l| js_trim(l).is_empty())
+            .unwrap_or(false)
+        {
             it.content.pop();
             it.origin.pop();
         }
@@ -1187,8 +1229,7 @@ fn parse_list(
     (html, i)
 }
 
-
-pub fn parse_blocks(tabs: &Tabs, lines: &[String], mut opts: BlockOpts) -> String {
+pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
     let mut frags: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < lines.len() {
@@ -1283,9 +1324,8 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], mut opts: BlockOpts) -> Strin
         // закрывающая серия # — только через пробел, иначе решётки остаются содержимым
         let atx = match match_atx_empty(&line) {
             Some(hashes) => Some((hashes, String::new())),
-            None => match_atx_content(&line).map(|(hashes, content)| {
-                (hashes, trim_end_sp(content).to_string())
-            }),
+            None => match_atx_content(&line)
+                .map(|(hashes, content)| (hashes, trim_end_sp(content).to_string())),
         };
         if let Some((hashes, content)) = atx {
             let lvl = hashes - leading_spaces(&line);
@@ -1324,7 +1364,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], mut opts: BlockOpts) -> Strin
                 let next = lines.get(i + 1).map(|l| tabs.expand(l));
                 if !js_trim(&ex).is_empty()
                     && para_open
-                    && !interrupts_paragraph(&ex, next.as_deref(), tabs)
+                    && !interrupts_paragraph(&ex, next.as_deref())
                 {
                     buf.push(if ex.starts_with(LAZY_MARK) {
                         ex
@@ -1444,7 +1484,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], mut opts: BlockOpts) -> Strin
             }
             if !buf.is_empty() && !lazy {
                 let next = lines.get(i + 1).map(|l| tabs.expand(l));
-                if interrupts_paragraph(&l, next.as_deref(), tabs) {
+                if interrupts_paragraph(&l, next.as_deref()) {
                     break;
                 }
             }
@@ -1541,8 +1581,6 @@ fn render_paragraph(lines: &[String], refs: &Refs, tight: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     fn p(text: &str) -> String {
         crate::parser::parse_markdown(text)
     }
@@ -1573,15 +1611,12 @@ mod tests {
             p("```js\nvar x = \"<b>\";\n```"),
             "<pre><code class=\"language-js\">var x = &quot;&lt;b&gt;&quot;;\n</code></pre>\n"
         );
+        assert_eq!(p("~~~\n<a>\n~~~"), "<pre><code>&lt;a&gt;\n</code></pre>\n");
+        assert_eq!(p("```\nunclosed"), "<pre><code>unclosed\n</code></pre>\n");
         assert_eq!(
-            p("~~~\n<a>\n~~~"),
-            "<pre><code>&lt;a&gt;\n</code></pre>\n"
+            p("    code\n    line"),
+            "<pre><code>code\nline\n</code></pre>\n"
         );
-        assert_eq!(
-            p("```\nunclosed"),
-            "<pre><code>unclosed\n</code></pre>\n"
-        );
-        assert_eq!(p("    code\n    line"), "<pre><code>code\nline\n</code></pre>\n");
         assert_eq!(
             p("    a\n\n    b"),
             "<pre><code>a\n\nb\n</code></pre>\n",
@@ -1629,7 +1664,6 @@ mod tests {
 
 #[cfg(test)]
 mod list_table_tests {
-    use super::*;
     use crate::parser::parse_markdown;
 
     #[test]

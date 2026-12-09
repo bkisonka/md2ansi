@@ -148,11 +148,11 @@ pub fn decode_entity(src: &str) -> Option<(String, usize)> {
             run += 1;
         }
         // если алфавитно-цифровой путь длиннее 47 — совпадение невозможно
-        if run < 48 || !matches!(b.get(1 + run), Some(c) if c.is_ascii_alphanumeric()) {
-            if b.get(1 + run) == Some(&b';') {
-                if let Some(ch) = named().get(&src[1..1 + run]) {
-                    return Some(((*ch).to_string(), run + 2));
-                }
+        if (run < 48 || !matches!(b.get(1 + run), Some(c) if c.is_ascii_alphanumeric()))
+            && b.get(1 + run) == Some(&b';')
+        {
+            if let Some(ch) = named().get(&src[1..1 + run]) {
+                return Some(((*ch).to_string(), run + 2));
             }
         }
     }
@@ -223,7 +223,10 @@ mod tests {
 
     #[test]
     fn decode_all() {
-        assert_eq!(decode_entities("a &amp; b &lt; c &nope;"), "a & b < c &nope;");
+        assert_eq!(
+            decode_entities("a &amp; b &lt; c &nope;"),
+            "a & b < c &nope;"
+        );
         assert_eq!(decode_entities("&#65;&#x42;"), "AB");
         assert_eq!(decode_entities("plain"), "plain");
     }

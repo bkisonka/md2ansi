@@ -9,8 +9,8 @@
 use crate::blocks::Refs;
 use crate::entities::{decode_entities, decode_entity};
 use crate::util::{
-    contains_unescaped_bracket, encode_uri, esc, is_js_ws, js_trim, normalize_label,
-    safe_href, unescape_string,
+    contains_unescaped_bracket, encode_uri, esc, is_js_ws, js_trim, normalize_label, safe_href,
+    unescape_string,
 };
 
 #[derive(Debug)]
@@ -66,7 +66,10 @@ fn js_unit_next(raw: &str, byte_idx: usize) -> char {
 
 #[inline]
 fn is_special(b: u8) -> bool {
-    matches!(b, b'\\' | b'`' | b'<' | b'_' | b'~' | b'[' | b'*' | b'&' | b'\n')
+    matches!(
+        b,
+        b'\\' | b'`' | b'<' | b'_' | b'~' | b'[' | b'*' | b'&' | b'\n'
+    )
 }
 
 fn flush_text(nodes: &mut Vec<Node>, text: &mut String) {
@@ -373,10 +376,10 @@ fn resolve_delims(nodes: &mut Vec<Node>) {
                 _ => unreachable!(),
             };
             // разделители между парой снимаются со стека и остаются literal-ом
-            for j in oi + 1..idx {
-                if let Node::Delim { ch, n, .. } = &nodes[j] {
+            for node in &mut nodes[oi + 1..idx] {
+                if let Node::Delim { ch, n, .. } = node {
                     let s = esc(&ch.to_string().repeat(*n));
-                    nodes[j] = Node::Text(s);
+                    *node = Node::Text(s);
                 }
             }
             let use_n = if n_ch == '~' {
@@ -505,10 +508,7 @@ fn autolink_mail(s: &str) -> Option<(String, usize)> {
         }
         Some(start + len)
     };
-    let Some(first) = parse_label(i) else {
-        return None;
-    };
-    i = first;
+    i = parse_label(i)?;
     let mut labels = 1usize;
     loop {
         if b.get(i) != Some(&b'.') {
@@ -537,7 +537,13 @@ struct LinkParsed {
 
 /// parseLinkAt: i указывает на '['. Ссылка не может содержать другую ссылку —
 /// внутренняя имеет приоритет.
-fn parse_link_at(raw: &str, i: usize, refs: &Refs, depth: usize, is_img: bool) -> Option<LinkParsed> {
+fn parse_link_at(
+    raw: &str,
+    i: usize,
+    refs: &Refs,
+    depth: usize,
+    is_img: bool,
+) -> Option<LinkParsed> {
     let b = raw.as_bytes();
     let pos = i + 1;
     // закрывающая ] с учётом вложенности и экранирования;
@@ -582,9 +588,9 @@ fn parse_link_at(raw: &str, i: usize, refs: &Refs, depth: usize, is_img: bool) -
     let label_end = label_end?;
     let label = &raw[pos..label_end];
     let mut k = label_end + 1;
-    let mut dest: Option<String> = None;
+    let dest: Option<String>;
     let mut title: Option<String> = None;
-    let mut end;
+    let end;
     if b.get(k) == Some(&b'(') {
         k += 1;
         // части ссылки могут разрывать строки
@@ -703,10 +709,7 @@ fn parse_link_at(raw: &str, i: usize, refs: &Refs, depth: usize, is_img: bool) -
         }
         if b.get(k) != Some(&b')') {
             // инлайн-адрес не разобрался: по спеке пробуется короткая ссылка по метке
-            let def = refs.map.get(&normalize_label(label));
-            let Some(def) = def else {
-                return None;
-            };
+            let def = refs.map.get(&normalize_label(label))?;
             if contains_unescaped_bracket(label) {
                 return None;
             }
@@ -719,9 +722,7 @@ fn parse_link_at(raw: &str, i: usize, refs: &Refs, depth: usize, is_img: bool) -
         }
     } else if b.get(k) == Some(&b'[') {
         // полная ссылка [текст][id]
-        let Some(close) = raw[k + 1..].find(']').map(|r| r + k + 1) else {
-            return None;
-        };
+        let close = raw[k + 1..].find(']').map(|r| r + k + 1)?;
         let id_raw = &raw[k + 1..close];
         // идентификатор метки не содержит неэкранированных скобок; текст — может
         if contains_unescaped_bracket(id_raw) {
@@ -906,7 +907,11 @@ mod tests {
         );
         assert_eq!(r("<a b>"), "&lt;a b&gt;");
         assert_eq!(r("<>"), "&lt;&gt;");
-        assert_eq!(r("<m:abc>"), "&lt;m:abc&gt;", "односимвольная схема — не автолинк");
+        assert_eq!(
+            r("<m:abc>"),
+            "&lt;m:abc&gt;",
+            "односимвольная схема — не автолинк"
+        );
         assert_eq!(
             r("<javascript:alert(1)>"),
             "&lt;javascript:alert(1)&gt;",
@@ -918,8 +923,16 @@ mod tests {
     fn emphasis_flanking() {
         assert_eq!(r("*foo*"), "<em>foo</em>");
         assert_eq!(r("**foo**"), "<strong>foo</strong>");
-        assert_eq!(r("a*foo*b"), "a<em>foo</em>b", "звёздочка внутрисловная — можно");
-        assert_eq!(r("a_foo_b"), "a_foo_b", "подчёркивание внутрисловное — нельзя");
+        assert_eq!(
+            r("a*foo*b"),
+            "a<em>foo</em>b",
+            "звёздочка внутрисловная — можно"
+        );
+        assert_eq!(
+            r("a_foo_b"),
+            "a_foo_b",
+            "подчёркивание внутрисловное — нельзя"
+        );
         assert_eq!(r("***foo***"), "<em><strong>foo</strong></em>");
         assert_eq!(r("****foo****"), "<strong><strong>foo</strong></strong>");
         assert_eq!(r("*foo bar*"), "<em>foo bar</em>");
@@ -941,9 +954,18 @@ mod tests {
             r_ref("[foo][bar]", &[("bar", "/url")]),
             "<a href=\"/url\">foo</a>"
         );
-        assert_eq!(r_ref("[foo]", &[("foo", "/url")]), "<a href=\"/url\">foo</a>");
-        assert_eq!(r_ref("[foo][]", &[("foo", "/url")]), "<a href=\"/url\">foo</a>");
-        assert_eq!(r("![alt](/img.png)"), "<img src=\"/img.png\" alt=\"alt\" />");
+        assert_eq!(
+            r_ref("[foo]", &[("foo", "/url")]),
+            "<a href=\"/url\">foo</a>"
+        );
+        assert_eq!(
+            r_ref("[foo][]", &[("foo", "/url")]),
+            "<a href=\"/url\">foo</a>"
+        );
+        assert_eq!(
+            r("![alt](/img.png)"),
+            "<img src=\"/img.png\" alt=\"alt\" />"
+        );
         assert_eq!(
             r("![alt *em*](/i.png)"),
             "<img src=\"/i.png\" alt=\"alt em\" />",

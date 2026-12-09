@@ -6,6 +6,7 @@
 
 /// Одна запись spec-набора: { n, section, md, html }.
 pub struct SpecExample {
+    #[allow(dead_code)] // номер примера — для отладки по MD2ANSI_EXAMPLE
     pub n: u32,
     pub section: String,
     pub md: String,
@@ -13,7 +14,10 @@ pub struct SpecExample {
 }
 
 pub fn parse_examples(src: &str) -> Result<Vec<SpecExample>, String> {
-    let mut p = P { s: src.as_bytes(), i: 0 };
+    let mut p = P {
+        s: src.as_bytes(),
+        i: 0,
+    };
     p.ws();
     p.expect(b'[')?;
     let mut out = Vec::new();
@@ -63,7 +67,12 @@ pub fn parse_examples(src: &str) -> Result<Vec<SpecExample>, String> {
             (Some(n), Some(section), Some(md), Some(html)) => (n, section, md, html),
             _ => return Err(format!("запись {} с неполными полями", out.len() + 1)),
         };
-        out.push(SpecExample { n, section, md, html });
+        out.push(SpecExample {
+            n,
+            section,
+            md,
+            html,
+        });
         p.ws();
         match p.peek() {
             Some(b',') => {

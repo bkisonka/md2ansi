@@ -3,6 +3,9 @@
 //! осознанного изменения стилей (палитра — константы в src/ansi.rs).
 
 use md2ansi::ansi::{ColorMode, Profile};
+use support::json::parse_examples;
+
+mod support;
 use md2ansi::render_terminal::{render, RenderOpts};
 
 fn opts_for(profile: Profile) -> RenderOpts {
@@ -67,6 +70,19 @@ fn color_detection_rules() {
     // TERM=dumb — plain даже на tty
     std::env::set_var("TERM", "dumb");
     assert_eq!(ColorMode::Auto.detect(true), Profile::Plain);
+}
+
+/// Fuzz-lite рендера: весь spec-набор прогоняется через ANSI-рендер в каждом
+/// профиле — паник и зависаний быть не должно (парсер тотален, рендер тоже).
+#[test]
+fn all_652_examples_render_ansi_without_panic() {
+    let spec = parse_examples(include_str!("commonmark-spec.json")).expect("spec json");
+    for ex in &spec {
+        let html = md2ansi::parse_markdown(&ex.md);
+        for (_name, profile) in profiles() {
+            let _ = render(&html, &opts_for(profile));
+        }
+    }
 }
 
 /// Тесты переносов и таблиц на уровне рендера.

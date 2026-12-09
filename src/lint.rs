@@ -284,9 +284,8 @@ fn inline_link_urls(l: &str) -> Vec<String> {
     urls
 }
 
-/// Согласованность маски и линейного скана покрывается тестами выше;
-/// closes_fence в fallback-скане не нужен — там собственная проверка закрывателя.
-
+// Согласованность маски и линейного скана покрывается тестами выше;
+// closes_fence в fallback-скане не нужен — там собственная проверка закрывателя.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,7 +310,11 @@ mod tests {
     fn odd_backticks_and_hash() {
         let is = issues("`код\n#\n## ок\n###нет");
         let msgs: Vec<(usize, bool)> = is.iter().map(|i| (i.line, i.warn)).collect();
-        assert_eq!(msgs, vec![(1, true), (4, false)], "нечётные кавычки и «###нет»");
+        assert_eq!(
+            msgs,
+            vec![(1, true), (4, false)],
+            "нечётные кавычки и «###нет»"
+        );
     }
 
     #[test]
@@ -355,6 +358,9 @@ mod tests {
         // забор внутри цитаты: строка «#нет» внутри — не проверяется
         let text = "> ```\n> #нет\n> ```\n";
         let is = issues(text);
-        assert!(is.iter().all(|i| i.line != 2), "строка внутри забора цитаты");
+        assert!(
+            is.iter().all(|i| i.line != 2),
+            "строка внутри забора цитаты"
+        );
     }
 }

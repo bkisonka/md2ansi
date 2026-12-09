@@ -36,7 +36,10 @@ impl MdParser {
     pub fn parse_with_mask(&self, text: &str) -> (String, Mask) {
         // NUL заменяется на U+FFFD (правило безопасности спеки);
         // \r\n и lone \r — к \n
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "\u{FFFD}");
+        let normalized = text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\0', "\u{FFFD}");
         let lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
         // кэш табов живёт один вызов parse (в JS — new Map на вызов)
         self.tabs.reset();

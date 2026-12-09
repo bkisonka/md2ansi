@@ -26,9 +26,22 @@ pub fn esc(s: &str) -> String {
 pub fn is_js_ws(c: char) -> bool {
     matches!(
         c,
-        '\u{09}' | '\u{0A}' | '\u{0B}' | '\u{0C}' | '\u{0D}' | '\u{20}' | '\u{A0}'
-            | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}'
-            | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
+        '\u{09}'
+            | '\u{0A}'
+            | '\u{0B}'
+            | '\u{0C}'
+            | '\u{0D}'
+            | '\u{20}'
+            | '\u{A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
     )
 }
 
@@ -169,8 +182,18 @@ pub fn encode_uri(u: &str) -> String {
 /// (<irc://…> и даже <made-up-scheme://…> — ссылки). Обфускации вида
 /// "java\tscript:" / "java&#115;cript:" мешает нормализация ниже.
 const BAD_SCHEMES: &[&str] = &[
-    "javascript", "vbscript", "data", "blob", "file", "about", "view-source", "jar",
-    "livescript", "mocha", "chrome", "resource",
+    "javascript",
+    "vbscript",
+    "data",
+    "blob",
+    "file",
+    "about",
+    "view-source",
+    "jar",
+    "livescript",
+    "mocha",
+    "chrome",
+    "resource",
 ];
 
 /// safeHref (md-editor.js:54–61): entities расшифровываются до проверки,
@@ -179,9 +202,7 @@ pub fn safe_href(u: &str) -> bool {
     let decoded = decode_entities(u);
     let mut stripped = String::with_capacity(decoded.len());
     for c in decoded.chars() {
-        let drop = is_js_ws(c)
-            || matches!(c, '\u{00}'..='\u{1F}')
-            || c == '\u{7F}';
+        let drop = is_js_ws(c) || matches!(c, '\u{00}'..='\u{1F}') || c == '\u{7F}';
         if !drop {
             stripped.push(c);
         }
@@ -235,7 +256,10 @@ mod tests {
         assert!(contains_unescaped_bracket("a[b"));
         assert!(!contains_unescaped_bracket("a\\[b"));
         assert!(!contains_unescaped_bracket("ab"));
-        assert!(contains_unescaped_bracket("a\\\\]"), "второй ] неэкранирован");
+        assert!(
+            contains_unescaped_bracket("a\\\\]"),
+            "второй ] неэкранирован"
+        );
     }
 
     #[test]
@@ -261,13 +285,20 @@ mod tests {
         assert!(safe_href("page.md"));
         assert!(safe_href("#frag"));
         assert!(safe_href(""));
-        assert!(safe_href("a:"), "односимвольная схема — относительный адрес");
+        assert!(
+            safe_href("a:"),
+            "односимвольная схема — относительный адрес"
+        );
     }
 
     #[test]
     fn unescape() {
         assert_eq!(unescape_string("a\\*b"), "a*b");
-        assert_eq!(unescape_string("a\\zb"), "a\\zb", "не пунктуация — слэш остаётся");
+        assert_eq!(
+            unescape_string("a\\zb"),
+            "a\\zb",
+            "не пунктуация — слэш остаётся"
+        );
         assert_eq!(unescape_string("&amp;x"), "&x");
         assert_eq!(unescape_string("&nope;"), "&nope;");
         assert_eq!(
