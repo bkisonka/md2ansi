@@ -6,6 +6,12 @@
 //! вне задокументированных исключений планка 573/573, байт-в-байт
 //! (tests/commonmark-spec.json, tests/spec.rs).
 
+mod blocks;
+mod entities;
+mod tabs;
+mod unipunct;
+mod util;
+
 pub fn parse_markdown(_text: &str) -> String {
     // Заглушка M0: заполнится портом блоков/инлайнов (M2–M4).
     String::new()
