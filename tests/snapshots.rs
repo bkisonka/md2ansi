@@ -1,0 +1,90 @@
+//! Снапшот-тесты ANSI-рендера: фикстуры × четыре профиля цвета.
+//! Золотые файлы перегенерируются scripts/make-snapshots.sh после
+//! осознанного изменения стилей (палитра — константы в src/ansi.rs).
+
+use md2ansi::ansi::{ColorMode, Profile};
+use md2ansi::render_terminal::{render, RenderOpts};
+
+fn opts_for(profile: Profile) -> RenderOpts {
+    RenderOpts {
+        profile,
+        width: 60,
+        wrap: true,
+        osc8: false,
+    }
+}
+
+fn profiles() -> [(&'static str, Profile); 4] {
+    [
+        ("plain", Profile::Plain),
+        ("c16", Profile::C16),
+        ("c256", Profile::C256),
+        ("truecolor", Profile::TrueColor),
+    ]
+}
+
+#[test]
+fn snapshots_match() {
+    for fixture in ["demo", "edge"] {
+        let md = std::fs::read_to_string(format!("tests/fixtures/{fixture}.md"))
+            .expect("фикстура читается");
+        let html = md2ansi::parse_markdown(&md);
+        for (name, profile) in profiles() {
+            let got = render(&html, &opts_for(profile));
+            let path = format!("tests/fixtures/{fixture}.{name}.ansi");
+            let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("золотой файл {path} не читается ({e}); перегенерируй scripts/make-snapshots.sh")
+            });
+            assert!(
+                got == expected,
+                "снапшот {path} разошёлся; если изменение стилей осознанное — перегенерируй scripts/make-snapshots.sh"
+            );
+        }
+    }
+}
+
+/// Детекция профиля из окружения (без tty — цвет выключен).
+#[test]
+fn color_detection_rules() {
+    // прямой режим всегда детерминирован
+    assert_eq!(ColorMode::Never.detect(false), Profile::Plain);
+    assert_eq!(ColorMode::Always.detect(false), Profile::TrueColor);
+    assert_eq!(ColorMode::C16.detect(false), Profile::C16);
+    // NO_COLOR respected
+    std::env::set_var("NO_COLOR", "1");
+    assert_eq!(ColorMode::Auto.detect(true), Profile::Plain);
+    std::env::remove_var("NO_COLOR");
+    // не-tty без CLICOLOR_FORCE — plain
+    std::env::remove_var("CLICOLOR_FORCE");
+    std::env::set_var("TERM", "xterm-256color");
+    assert_eq!(ColorMode::Auto.detect(false), Profile::Plain);
+    // tty + 256color → C256
+    assert_eq!(ColorMode::Auto.detect(true), Profile::C256);
+    // tty + truecolor → TrueColor
+    std::env::set_var("COLORTERM", "truecolor");
+    assert_eq!(ColorMode::Auto.detect(true), Profile::TrueColor);
+    std::env::remove_var("COLORTERM");
+    // TERM=dumb — plain даже на tty
+    std::env::set_var("TERM", "dumb");
+    assert_eq!(ColorMode::Auto.detect(true), Profile::Plain);
+}
+
+/// Тесты переносов и таблиц на уровне рендера.
+#[test]
+fn wrapping_basics() {
+    let html = md2ansi::parse_markdown(&format!("{} слово", "слово ".repeat(20)));
+    let out = render(&html, &opts_for(Profile::Plain));
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines.len() >= 2, "длинный абзац переносится: {out:?}");
+    assert!(lines.iter().all(|l| l.chars().count() <= 60 + 2));
+
+    // --no-wrap
+    let no_wrap = RenderOpts {
+        profile: Profile::Plain,
+        width: 20,
+        wrap: false,
+        osc8: false,
+    };
+    let out = render(&html, &no_wrap);
+    assert_eq!(out.lines().count(), 1, "--no-wrap держит одну строку");
+}

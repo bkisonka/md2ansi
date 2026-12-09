@@ -6,13 +6,18 @@
 //! вне задокументированных исключений планка 573/573, байт-в-байт
 //! (tests/commonmark-spec.json, tests/spec.rs).
 
+pub mod ansi;
 mod blocks;
 mod entities;
+mod html_events;
 mod inline;
+pub mod lint;
 mod parser;
+pub mod render_terminal;
 mod tabs;
 mod unipunct;
 mod util;
+pub mod width;
 
 pub use parser::parse_markdown;
 pub use parser::MdParser;

@@ -1,0 +1,11 @@
+Строка с кодом , [4mhttps://auto.link[0m и [4mmail@example.com[0m .
+
+[img: картинка]
+
+[1mжирнее[0m и [3mfoo**bar[0m
+
+    код с отступа
+
+Ссылка [4mдлинная[0m
+ <https://example.com/very/long/url/that/needs/wrapping> в
+тексте.

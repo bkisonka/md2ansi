@@ -1,0 +1,214 @@
+//! ANSI-профили и стили (md2ansi): детекция возможностей терминала и
+//! SGR-последовательности. Три цветовые ступени с деградацией:
+//! truecolor → 256 → 16 (+bold-bright трюк не нужен: яркие 90–97).
+//! Значения палитры — константы, легко перенастроить.
+
+/// Цветовой профиль терминала.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    /// без ANSI-цветов (и почти без атрибутов)
+    Plain,
+    /// базовые 16 цветов
+    C16,
+    /// 256-цветная палитра
+    C256,
+    /// 24-битный цвет
+    TrueColor,
+}
+
+/// Режим из --color: auto детектирует по окружению.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+    TrueColor,
+    C256,
+    C16,
+}
+
+impl ColorMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            "truecolor" | "24bit" => Some(Self::TrueColor),
+            "256" => Some(Self::C256),
+            "16" => Some(Self::C16),
+            _ => None,
+        }
+    }
+
+    /// Детекция профиля: NO_COLOR / CLICOLOR_FORCE / COLORTERM / TERM / tty.
+    pub fn detect(self, stdout_is_tty: bool) -> Profile {
+        match self {
+            Self::Always => return Profile::TrueColor,
+            Self::Never => return Profile::Plain,
+            Self::TrueColor => return Profile::TrueColor,
+            Self::C256 => return Profile::C256,
+            Self::C16 => return Profile::C16,
+            Self::Auto => {}
+        }
+        if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            return Profile::Plain;
+        }
+        let force = std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0");
+        if !stdout_is_tty && !force {
+            return Profile::Plain;
+        }
+        if std::env::var_os("TERM").is_some_and(|v| v == "dumb") {
+            return Profile::Plain;
+        }
+        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+        if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+            return Profile::TrueColor;
+        }
+        let term = std::env::var("TERM").unwrap_or_default();
+        if term.contains("256color") {
+            return Profile::C256;
+        }
+        if term.is_empty() {
+            // неизвестный TERM, но tty живой — осторожная ступень
+            return Profile::C16;
+        }
+        Profile::C16
+    }
+}
+
+/// Готовый стиль: атрибуты + семантический цвет с тремя представлениями.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub dim: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: Option<ColorSpec>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ColorSpec {
+    /// 24-битный RGB
+    pub rgb: (u8, u8, u8),
+    /// индекс в 256-палитре
+    pub c256: u8,
+    /// код в 16-палитре (30–37 — обычные, 90–97 — яркие)
+    pub c16: u8,
+}
+
+pub const RESET: &str = "\x1b[0m";
+
+/// SGR-открыватель стиля под профиль (без RESET).
+pub fn sgr_open(style: &Style, profile: Profile) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if style.bold {
+        parts.push("1".into());
+    }
+    if style.dim && profile != Profile::Plain {
+        parts.push("2".into());
+    }
+    if style.italic {
+        parts.push("3".into());
+    }
+    if style.underline {
+        parts.push("4".into());
+    }
+    if style.strike {
+        parts.push("9".into());
+    }
+    if let Some(c) = style.color {
+        match profile {
+            Profile::TrueColor => parts.push(format!("38;2;{};{};{}", c.rgb.0, c.rgb.1, c.rgb.2)),
+            Profile::C256 => parts.push(format!("38;5;{}", c.c256)),
+            Profile::C16 => parts.push(c.c16.to_string()),
+            Profile::Plain => {}
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[{}m", parts.join(";"))
+    }
+}
+
+/// OSC 8: обёртка гиперссылки. URL вставляется как есть (символы вне
+/// допустимых уже процент-кодированы парсером).
+pub fn osc8_open(href: &str) -> String {
+    format!("\x1b]8;;{href}\x1b\\")
+}
+pub const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
+
+/* ===== Палитра ролей (константы) ===== */
+
+impl Style {
+    fn colored(rgb: (u8, u8, u8), c256: u8, c16: u8) -> Self {
+        Self {
+            color: Some(ColorSpec { rgb, c256, c16 }),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+    pub fn with_italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+    pub fn with_underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+
+    /// H1 — ярко-синий жирный
+    pub fn h1() -> Self {
+        Self::colored((96, 175, 255), 75, 94).with_bold()
+    }
+    /// H2 — ярко-циан жирный
+    pub fn h2() -> Self {
+        Self::colored((80, 220, 220), 80, 96).with_bold()
+    }
+    /// H3 — ярко-магента жирный
+    pub fn h3() -> Self {
+        Self::colored((200, 140, 255), 141, 95).with_bold()
+    }
+    /// H4–H6 — жирный без цвета
+    pub fn h_low() -> Self {
+        Self::default().with_bold()
+    }
+    /// инлайновый код — жёлтый
+    pub fn code_span() -> Self {
+        Self::colored((229, 192, 123), 179, 93)
+    }
+    /// текст блока кода — серый
+    pub fn code_block() -> Self {
+        Self::colored((140, 140, 140), 245, 90)
+    }
+    /// текст цитаты — серый курсивный
+    pub fn quote() -> Self {
+        Self::colored((150, 150, 150), 245, 90).with_italic()
+    }
+    /// маркеры списков — циан жирный
+    pub fn marker() -> Self {
+        Self::colored((80, 220, 220), 80, 96).with_bold()
+    }
+    /// текст ссылки — синий подчёркнутый
+    pub fn link() -> Self {
+        Self::colored((96, 175, 255), 75, 94).with_underline()
+    }
+    /// картинка — магента
+    pub fn image() -> Self {
+        Self::colored((200, 140, 255), 141, 95)
+    }
+    /// рамки таблиц/линии — серый тусклый
+    pub fn border() -> Self {
+        Self::default().with_dim()
+    }
+
+    pub fn with_dim(mut self) -> Self {
+        self.dim = true;
+        self
+    }
+}

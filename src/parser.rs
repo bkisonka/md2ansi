@@ -22,6 +22,11 @@ impl MdParser {
         Self { tabs: Tabs::new() }
     }
 
+    /// Кэш раскрытия табов (нужен линтеру для fallback-скана заборов).
+    pub fn tabs(&self) -> &Tabs {
+        &self.tabs
+    }
+
     /// Только HTML (маска не нужна).
     pub fn parse(&self, text: &str) -> String {
         self.parse_with_mask(text).0
