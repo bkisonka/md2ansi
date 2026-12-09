@@ -794,7 +794,399 @@ pub fn is_table_sep(l: &str) -> bool {
     })
 }
 
-/* ===== Главный блочный цикл (md-editor.js:845–1041) ===== */
+/* ===== Списки (md-editor.js:729–844) и GFM-таблицы (969–984) ===== */
+
+/// Голова пункта списка: /^(\s*)([-*+]|\d{1,9}[.)])([ \t]+(.*))?$/
+struct ItemHead {
+    /// m[1]: ведущий \s* (набор ECMAScript) — в СИМВОЛАХ (набор \s — BMP,
+    /// символы = UTF-16-единицам)
+    indent_chars: usize,
+    /// m[2]: маркер
+    marker: String,
+    /// есть ли группа ([ \t]+(.*))
+    has_ws_group: bool,
+    /// пробельный прогон после маркера (в JS — m[3] без m[4], то есть [ \t]+)
+    tail: String,
+    /// m[4]: содержимое после пробельного прогона
+    rest: Option<String>,
+}
+
+fn item_head(ex: &str) -> Option<ItemHead> {
+    let mut indent_chars = 0usize;
+    let mut byte_pos = 0usize;
+    for c in ex.chars() {
+        if crate::util::is_js_ws(c) {
+            indent_chars += 1;
+            byte_pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let b = &ex.as_bytes()[byte_pos..];
+    let marker_len = match b.first() {
+        Some(b'-' | b'*' | b'+') => 1,
+        Some(c) if c.is_ascii_digit() => {
+            let mut r = 0;
+            while r < b.len() && b[r].is_ascii_digit() {
+                r += 1;
+            }
+            if r >= 1 && r <= 9 && matches!(b.get(r), Some(b'.' | b')')) {
+                r + 1
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let marker = ex[byte_pos..byte_pos + marker_len].to_string();
+    let after = byte_pos + marker_len;
+    match b.get(marker_len) {
+        None => Some(ItemHead {
+            indent_chars,
+            marker,
+            has_ws_group: false,
+            tail: String::new(),
+            rest: None,
+        }),
+        Some(b' ' | b'\t') => {
+            let mut k = marker_len;
+            while matches!(b.get(k), Some(b' ' | b'\t')) {
+                k += 1;
+            }
+            let ws_end = after + (k - marker_len);
+            Some(ItemHead {
+                indent_chars,
+                marker,
+                has_ws_group: true,
+                tail: ex[after..ws_end].to_string(),
+                rest: Some(ex[ws_end..].to_string()),
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+/// Срез строки с n-го символа (колонки списков считаются в символах).
+fn char_slice_from(s: &str, n_chars: usize) -> String {
+    s.chars().skip(n_chars).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// 't' — строка содержимого
+    Text,
+    /// 'b' — пустая строка на уровне самого пункта
+    Blank,
+    /// 'd' — пустая строка под открытым вложенным блоком
+    Deep,
+    /// 'f' — пустая строка внутри открытого забора
+    Fence,
+}
+
+struct ListItem {
+    content: Vec<String>,
+    origin: Vec<i64>,
+    kinds: Vec<Kind>,
+    blank_start: bool,
+    /// колонка содержимого — в СИМВОЛАХ
+    col: usize,
+}
+
+fn origin_at(ctx: Option<&BlockCtx>, i: usize) -> i64 {
+    match ctx {
+        Some(c) => c.origin[i],
+        None => -1,
+    }
+}
+
+fn next_ex(tabs: &Tabs, lines: &[String], i: usize) -> Option<String> {
+    lines.get(i + 1).map(|l| tabs.expand(l))
+}
+
+/// Тело пункта открывается блочным тегом: /^<(?:ul|ol|blockquote|pre|hr|table|
+/// h[1-6]|p)[\s>]/ (граница тега самопорождённая — ASCII '>' или '\n').
+fn starts_block_tag(body: &str) -> bool {
+    let b = body.as_bytes();
+    if b.first() != Some(&b'<') {
+        return false;
+    }
+    let rest = &b[1..];
+    let boundary = |s: &[u8]| -> bool {
+        matches!(s.first(), Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r'))
+    };
+    for name in [
+        &b"ul"[..], &b"ol"[..], &b"blockquote"[..], &b"pre"[..], &b"hr"[..], &b"table"[..], &b"p"[..],
+    ] {
+        if rest.starts_with(name) && boundary(&rest[name.len()..]) {
+            return true;
+        }
+    }
+    for lvl in b'1'..=b'6' {
+        let name = [b'h', lvl];
+        if rest.starts_with(&name) && boundary(&rest[name.len()..]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// parseList — многоабзацные пункты, ленивое продолжение, вложенность через
+/// рекурсию. Возвращает (html, следующий индекс).
+#[allow(clippy::too_many_arguments)]
+fn parse_list(
+    tabs: &Tabs,
+    lines: &[String],
+    start: usize,
+    refs: &mut Refs,
+    depth: usize,
+    collect: bool,
+    ctx: Option<&BlockCtx>,
+) -> (String, usize) {
+    let first_ex = tabs.expand(&lines[start]);
+    let Some(h) = item_head(&first_ex) else {
+        // в JS сюда попасть нельзя (маркер проверен в parseBlocks)
+        return (String::new(), start + 1);
+    };
+    let ordered = h.marker.bytes().any(|c| c.is_ascii_digit());
+    let start_num: usize = if ordered {
+        h.marker[..h.marker.len() - 1].parse().unwrap_or(0)
+    } else {
+        0
+    };
+    let bullet_ch = if ordered { String::new() } else { h.marker.clone() };
+    let ordered_delim = if ordered { h.marker.as_bytes()[1] } else { 0 };
+    // Правило спеки: 4+ пробела после маркера — содержимое с отступом маркер+1,
+    // лишние пробелы остаются частью содержимого (могут начать блок кода).
+    // afterMarker = длина пробельного прогона (в JS — m[3].length − m[4].length)
+    let after_of = |hm: &ItemHead| -> usize { hm.tail.chars().count() };
+    let after_marker = after_of(&h);
+    let content_col =
+        h.indent_chars + h.marker.chars().count() + if after_marker > 4 { 1 } else { after_marker };
+    let mut items: Vec<ListItem> = Vec::new();
+    let mut cur: Option<ListItem> = None;
+    let mut loose = false;
+    let mut para_open = false;
+    let mut deep_block = false; // открыт вложенный блок (список/фенс)
+    let mut open_fence: Option<Fence> = None;
+    let mut gap_blank = false; // пустые строки идут подряд с последней непустой строки
+    let mut i = start;
+    while i < lines.len() {
+        let ex = tabs.expand(&lines[i]);
+        if is_blank_line(&ex) {
+            // пункт, начавшийся с пустой строки, выдерживает максимум одну пустую:
+            // он закрывается, но последующие пункты продолжают список
+            let Some(c) = cur.as_mut() else {
+                break;
+            };
+            if c.blank_start {
+                let closed = cur.take().unwrap();
+                items.push(closed);
+                gap_blank = true;
+                para_open = false;
+                i += 1;
+                continue;
+            }
+            c.content.push(String::new());
+            let origin = origin_at(ctx, i);
+            let c = cur.as_mut().unwrap();
+            c.origin.push(origin);
+            c.kinds.push(if open_fence.is_some() {
+                Kind::Fence
+            } else if deep_block {
+                Kind::Deep
+            } else {
+                Kind::Blank
+            });
+            gap_blank = true;
+            para_open = false;
+            i += 1;
+            continue;
+        }
+        let indent = leading_spaces(&ex);
+        let m = item_head(&ex);
+        // содержимое текущего пункта (в т.ч. вложенные блоки глубже contentCol)
+        let takes_content = match &cur {
+            Some(c) => indent >= c.col,
+            None => false,
+        };
+        if takes_content {
+            let c = cur.as_mut().unwrap();
+            let inner = char_slice_from(&ex, c.col);
+            c.content.push(inner.clone());
+            c.origin.push(origin_at(ctx, i));
+            c.kinds.push(Kind::Text);
+            if let Some(f) = &open_fence {
+                if closes_fence(&inner, f) {
+                    open_fence = None;
+                    deep_block = false;
+                }
+            } else if let Some(f) = fence_at(&inner) {
+                deep_block = true;
+                open_fence = Some(f);
+            } else {
+                deep_block = if indent > c.col {
+                    deep_block
+                } else {
+                    is_list_marker_line(&inner)
+                };
+            }
+            para_open = para_open_after(&inner);
+            gap_blank = false;
+            i += 1;
+            continue;
+        }
+        // новый пункт того же списка: маркер с отступом до 3 пробелов
+        // (спека #295: пункты одного списка могут иметь разный отступ)
+        let is_ord = m.as_ref().map(|hm| hm.marker.bytes().any(|c| c.is_ascii_digit()));
+        let marker_at_level = m.is_some() && indent <= 3;
+        let same_type = match (&m, cur.as_ref()) {
+            (Some(hm), Some(_c)) => {
+                let ord_here = is_ord.unwrap_or(false);
+                !(ord_here != ordered
+                    || (!ord_here && hm.marker != bullet_ch)
+                    || (ord_here && hm.marker.as_bytes()[1] != ordered_delim))
+            }
+            _ => true,
+        };
+        if marker_at_level && same_type {
+            // строка-прерыватель на уровне списка завершает список раньше,
+            // чем станет похожа на пункт
+            let next = next_ex(tabs, lines, i);
+            if interrupts_non_list(&ex, next.as_deref(), tabs) {
+                break;
+            }
+            // пустые строки непосредственно перед новым пунктом делают список
+            // свободным (loose) — правило линейного промежутка из спеки
+            if gap_blank {
+                loose = true;
+            }
+            deep_block = false;
+            open_fence = None;
+            gap_blank = false;
+            if let Some(old) = cur.take() {
+                items.push(old);
+            }
+            let hm = m.as_ref().unwrap();
+            // пункт с пустой первой строкой: отступ содержимого всегда маркер+1
+            let blank_item = hm.rest.is_none() || hm.rest.as_deref() == Some("");
+            let after_m = after_of(hm);
+            let col = if blank_item {
+                hm.indent_chars + hm.marker.chars().count() + 1
+            } else {
+                hm.indent_chars + hm.marker.chars().count() + if after_m > 4 { 1 } else { after_m }
+            };
+            let first_content = char_slice_from(&ex, col);
+            para_open = para_open_after(&first_content);
+            let mut item = ListItem {
+                content: vec![first_content.clone()],
+                origin: vec![origin_at(ctx, i)],
+                kinds: vec![Kind::Text],
+                blank_start: blank_item,
+                col,
+            };
+            if let Some(f) = fence_at(&first_content) {
+                deep_block = true;
+                open_fence = Some(f);
+            } else {
+                deep_block = is_list_marker_line(&first_content);
+            }
+            let _ = &mut item;
+            cur = Some(item);
+            i += 1;
+            continue;
+        }
+        // ленивое продолжение: строка-маркер на уровне списка ленивой быть не
+        // может — она либо продолжает список, либо разрывает его (напр. «3)»
+        // после «2.»)
+        if cur.is_some() && para_open && !marker_at_level {
+            let next = next_ex(tabs, lines, i);
+            if !interrupts_paragraph(&ex, next.as_deref(), tabs) {
+                let c = cur.as_mut().unwrap();
+                c.content.push(if ex.starts_with(LAZY_MARK) {
+                    ex.clone()
+                } else {
+                    format!("{LAZY_MARK}{ex}")
+                });
+                c.origin.push(origin_at(ctx, i));
+                c.kinds.push(Kind::Text);
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if let Some(c) = cur.take() {
+        items.push(c);
+    }
+    // пустая строка между прямыми блоками пункта — тоже loose; пустые внутри
+    // фенса ('f') не считаются вовсе, пустые при открытом вложенном списке
+    // ('d') — только если продолжение на уровне самого пункта (без отступа)
+    'outer: for it in &items {
+        for b in 0..it.content.len() {
+            let kind = it.kinds[b];
+            if !matches!(kind, Kind::Blank | Kind::Deep) {
+                continue;
+            }
+            let prev = it.content[..b].iter().any(|x| !js_trim(x).is_empty());
+            let after = it.content[b + 1..].iter().find(|x| !js_trim(x).is_empty());
+            let Some(after) = after else {
+                continue;
+            };
+            let starts_nonspace = after.chars().next().map(|c| !crate::util::is_js_ws(c)).unwrap_or(false);
+            if kind == Kind::Blank || starts_nonspace {
+                loose = true;
+                break 'outer;
+            }
+        }
+    }
+    let mut inner_parts: Vec<String> = Vec::new();
+    for it in &mut items {
+        // хвостовые пустые строки пункта не рендерятся
+        while it.content.last().map(|l| js_trim(l).is_empty()).unwrap_or(false) {
+            it.content.pop();
+            it.origin.pop();
+        }
+        let item_ctx = ctx.map(|c| BlockCtx {
+            origin: &it.origin,
+            mask: c.mask,
+        });
+        // содержимое определений ссылок внутри пунктов в pass 1 не собирается
+        // (осознанная асимметрия с цитатами — сохранена из JS)
+        let body = if collect {
+            String::new()
+        } else {
+            parse_blocks(
+                tabs,
+                &it.content,
+                BlockOpts {
+                    refs,
+                    tight: !loose,
+                    depth: depth + 1,
+                    collect,
+                    ctx: item_ctx,
+                },
+            )
+        };
+        // содержимое-блок (а не tight-абзац) печатается с новой строки после <li>
+        let block_first = starts_block_tag(&body);
+        let open_li = if (loose || block_first) && !body.is_empty() {
+            "<li>\n"
+        } else {
+            "<li>"
+        };
+        inner_parts.push(format!("{open_li}{body}</li>"));
+    }
+    let inner = inner_parts.join("\n");
+    let tag = if ordered { "ol" } else { "ul" };
+    let start_attr = if ordered && start_num != 1 {
+        format!(" start=\"{start_num}\"")
+    } else {
+        String::new()
+    };
+    let html = format!("<{tag}{start_attr}>\n{inner}\n</{tag}>\n");
+    (html, i)
+}
+
 
 pub fn parse_blocks(tabs: &Tabs, lines: &[String], mut opts: BlockOpts) -> String {
     let mut frags: Vec<String> = Vec::new();
@@ -970,8 +1362,69 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], mut opts: BlockOpts) -> Strin
             continue;
         }
 
-        /* --- список (M3) --- */
-        // добавляется портом parseList; пока список-строки уходят в абзац
+        /* --- GFM-таблица: заголовок содержит |, разделитель совпадает по числу ячеек --- */
+        if line.contains('|') && i + 1 < lines.len() && is_table_sep(&tabs.expand(&lines[i + 1])) {
+            let head = split_cells(&line);
+            let sep_cells = split_cells(&tabs.expand(&lines[i + 1]));
+            if head.len() == sep_cells.len() {
+                let aligns: Vec<Option<&'static str>> = sep_cells
+                    .iter()
+                    .map(|c| {
+                        if c.starts_with(':') && c.ends_with(':') {
+                            Some("center")
+                        } else if c.ends_with(':') {
+                            Some("right")
+                        } else if c.starts_with(':') {
+                            Some("left")
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                i += 2;
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                while i < lines.len() && !js_trim(&lines[i]).is_empty() && lines[i].contains('|') {
+                    rows.push(split_cells(&tabs.expand(&lines[i])));
+                    i += 1;
+                }
+                let mut table = String::from("<table><thead><tr>");
+                for (ci, c) in head.iter().enumerate() {
+                    let a = aligns.get(ci).copied().flatten();
+                    table.push_str(&format!(
+                        "<th{}>{}</th>",
+                        a.map(|a| format!(" align=\"{a}\"")).unwrap_or_default(),
+                        render_inline(c, opts.refs)
+                    ));
+                }
+                table.push_str("</tr></thead><tbody>");
+                for r in &rows {
+                    table.push_str("<tr>");
+                    for (ci, _) in head.iter().enumerate() {
+                        let a = aligns.get(ci).copied().flatten();
+                        let cell = r.get(ci).map(String::as_str).unwrap_or("");
+                        table.push_str(&format!(
+                            "<td{}>{}</td>",
+                            a.map(|a| format!(" align=\"{a}\"")).unwrap_or_default(),
+                            render_inline(cell, opts.refs)
+                        ));
+                    }
+                    table.push_str("</tr>");
+                }
+                table.push_str("</tbody></table>\n");
+                frags.push(table);
+                continue;
+            }
+        }
+
+        /* --- список (многоабзацные пункты, ленивое продолжение, вложенность) --- */
+        if opts.depth < 50 && is_list_marker_line(&line) {
+            let ctx_ref = opts.ctx.as_ref();
+            let (html, next) =
+                parse_list(tabs, lines, i, opts.refs, opts.depth, opts.collect, ctx_ref);
+            frags.push(html);
+            i = next;
+            continue;
+        }
 
         /* --- абзац (+ setext-заголовок) --- */
         let mut buf: Vec<String> = Vec::new();
@@ -1170,6 +1623,94 @@ mod tests {
             p("[a]: /url\n\n[text][a]"),
             "<p>[text][a]</p>\n",
             "инлайны в M2-скелете не разрешают ссылки"
+        );
+    }
+}
+
+#[cfg(test)]
+mod list_table_tests {
+    use super::*;
+    use crate::parser::parse_markdown;
+
+    #[test]
+    fn simple_lists() {
+        assert_eq!(
+            parse_markdown("- один\n- два"),
+            "<ul>\n<li>один</li>\n<li>два</li>\n</ul>\n"
+        );
+        assert_eq!(
+            parse_markdown("5. пять\n6. шесть"),
+            "<ol start=\"5\">\n<li>пять</li>\n<li>шесть</li>\n</ol>\n"
+        );
+        // маркированный список прерывает абзац, нумерованный не с 1 — нет
+        assert_eq!(
+            parse_markdown("текст\n- пункт"),
+            "<p>текст</p>\n<ul>\n<li>пункт</li>\n</ul>\n"
+        );
+        assert_eq!(
+            parse_markdown("текст\n5. пункт"),
+            "<p>текст\n5. пункт</p>\n"
+        );
+    }
+
+    #[test]
+    fn loose_and_nested() {
+        // loose — флаг уровня списка: задевает ВСЕ пункты с телом
+        assert_eq!(
+            parse_markdown("- a\n\n  b\n- c"),
+            "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n"
+        );
+        // вложенный список
+        assert_eq!(
+            parse_markdown("- a\n  - b"),
+            "<ul>\n<li>a\n<ul>\n<li>b</li>\n</ul>\n</li>\n</ul>\n"
+        );
+        // смена маркера разрывает список
+        assert_eq!(
+            parse_markdown("- a\n* b"),
+            "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n"
+        );
+        assert_eq!(
+            parse_markdown("1. a\n2) b"),
+            "<ol>\n<li>a</li>\n</ol>\n<ol start=\"2\">\n<li>b</li>\n</ol>\n"
+        );
+    }
+
+    #[test]
+    fn lists_lazy_and_interrupts() {
+        // «***» на уровне списка — тематический разрыв, а не пункт
+        assert_eq!(
+            parse_markdown("- a\n***\n- b"),
+            "<ul>\n<li>a</li>\n</ul>\n<hr />\n<ul>\n<li>b</li>\n</ul>\n"
+        );
+        // забор внутри пункта: пустые строки в нём не делают список loose;
+        // тело с блочного тега печатается с новой строки после <li>,
+        // пустая info-строка забора не даёт class вовсе
+        assert_eq!(
+            parse_markdown("- ```\n  x\n\n  y\n  ```"),
+            "<ul>\n<li>\n<pre><code>x\n\ny\n</code></pre>\n</li>\n</ul>\n"
+        );
+    }
+
+    #[test]
+    fn gfm_tables() {
+        assert_eq!(
+            parse_markdown("| A | B |\n|---|---|\n| a1 | b1 |"),
+            "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>a1</td><td>b1</td></tr></tbody></table>\n"
+        );
+        assert_eq!(
+            parse_markdown("| L | C | R |\n|:--|:-:|--:|\n| 1 | 2 | 3 |"),
+            "<table><thead><tr><th align=\"left\">L</th><th align=\"center\">C</th><th align=\"right\">R</th></tr></thead><tbody><tr><td align=\"left\">1</td><td align=\"center\">2</td><td align=\"right\">3</td></tr></tbody></table>\n"
+        );
+        // короткая строка добивается, длинная обрезается до ширины заголовка
+        assert_eq!(
+            parse_markdown("| a | b |\n|---|---|\n| x |\n| 1 | 2 | 3 |"),
+            "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>x</td><td></td></tr><tr><td>1</td><td>2</td></tr></tbody></table>\n"
+        );
+        // таблица прерывает абзац
+        assert_eq!(
+            parse_markdown("текст\n| a |\n|---|\n| 1 |"),
+            "<p>текст</p>\n<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>\n"
         );
     }
 }
