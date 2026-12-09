@@ -1621,8 +1621,8 @@ mod tests {
         assert_eq!(p("[a]: /url"), "");
         assert_eq!(
             p("[a]: /url\n\n[text][a]"),
-            "<p>[text][a]</p>\n",
-            "инлайны в M2-скелете не разрешают ссылки"
+            "<p><a href=\"/url\">text</a></p>\n",
+            "определение из pass 1 разрешается в pass 2"
         );
     }
 }
