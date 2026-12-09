@@ -1,0 +1,16 @@
+[package]
+name = "md2ansi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT"
+description = "Markdown -> ANSI для терминала: верный порт парсера md-reader (CommonMark 0.31.2 + GFM-таблицы/зачёркивание)"
+publish = false
+
+# Ethos md-reader: без сторонних зависимостей — только std.
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
