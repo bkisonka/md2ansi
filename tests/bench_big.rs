@@ -1,21 +1,48 @@
 //! Микробенчмарк TUI-цикла на большом документе: «нажатие клавиши → кадр».
 //!
-//! Путь нажатия в --tui: правка буфера → parse_with_mask (2 прохода +
-//! маска заборов) → render → HTML-токенизация → блоки → ANSI-строки
-//! → нарезка на строки превью. Замеряем каждую ступень на документе ~1 МБ.
+//! Путь тот же, что в tui::refresh_preview после каждой правки: текст
+//! буфера (Editor::text) → parse_with_mask (2 прохода + маска заборов)
+//! → lint → render (HTML → токенизация → блоки → ANSI) → нарезка на строки
+//! превью. Профиль — 256 цветов, как в обычном цветном терминале: SGR и
+//! подсветка кода стоят дороже, чем Plain (он тоже печатается для сравнения).
 //!
 //! Запуск: cargo test --release --test bench_big -- --ignored --nocapture
 //! (#[ignore], чтобы обычный cargo test не тормозил).
+//!
+//! Бюджет на 1 МБ: parse ≤ 50 мс, нажатие → кадр ≤ 150 мс.
 
+use std::hint::black_box;
 use std::time::Instant;
 
 use md2ansi::ansi::Profile;
+use md2ansi::editor::Editor;
 use md2ansi::lint::lint;
 use md2ansi::render_terminal::{render, RenderOpts};
 use md2ansi::MdParser;
 
-/// Смешанный документ ~1 МБ: заголовки, абзацы с инлайн-разметкой,
-/// списки, цитаты, таблицы, заборы кода, entity.
+/// ширина панели превью, как в --tui на терминале 120 колонок
+const PREVIEW_WIDTH: usize = 60;
+/// число повторов полной правки: берём медиану
+const RUNS: usize = 7;
+
+const PARSE_BUDGET_MS: f64 = 50.0;
+const FRAME_BUDGET_MS: f64 = 150.0;
+
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn opts(profile: Profile) -> RenderOpts {
+    RenderOpts {
+        profile,
+        width: PREVIEW_WIDTH,
+        wrap: true,
+        osc8: false,
+    }
+}
+
+/// Смешанный документ: заголовки, абзацы с инлайн-разметкой, списки,
+/// цитаты, таблицы, заборы кода, entity.
 fn big_doc(target: usize) -> String {
     let mut out = String::with_capacity(target + 4096);
     let mut i = 0usize;
@@ -46,82 +73,124 @@ fn big_doc(target: usize) -> String {
     out
 }
 
+/// Редактор с документом и курсором в начале: вставка сверху — худший
+/// случай, документ переразбирается целиком.
+fn editor_with(doc: &str) -> Editor {
+    Editor::new(doc)
+}
+
+/// Полный путь одной правки — как в event_loop после клавиши.
+fn frame_after_keypress(editor: &mut Editor, parser: &MdParser, profile: Profile) -> f64 {
+    editor.insert_char('X');
+    let t = Instant::now();
+    let text = editor.text();
+    let (html, mask) = parser.parse_with_mask(&text);
+    let issues = lint(&text, &mask, parser.tabs()).len();
+    let ansi = render(&html, &opts(profile));
+    let preview: Vec<String> = ansi.lines().map(str::to_string).collect();
+    black_box((preview, issues, ansi));
+    ms(t.elapsed())
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+/// Время ступеней одного прохода (мс) и то, что они производят.
+struct Stages {
+    text_ms: f64,
+    parse_ms: f64,
+    lint_ms: f64,
+    render_ms: f64,
+    split_ms: f64,
+    issues: usize,
+    lines: usize,
+}
+
+/// Разбивка пути по ступеням (для печати).
+fn breakdown(editor: &Editor, parser: &MdParser, profile: Profile) -> Stages {
+    let t = Instant::now();
+    let text = editor.text();
+    let text_ms = ms(t.elapsed());
+    let t = Instant::now();
+    let (html, mask) = parser.parse_with_mask(&text);
+    let parse_ms = ms(t.elapsed());
+    let t = Instant::now();
+    let issues = lint(&text, &mask, parser.tabs()).len();
+    let lint_ms = ms(t.elapsed());
+    let t = Instant::now();
+    let ansi = render(&html, &opts(profile));
+    let render_ms = ms(t.elapsed());
+    let t = Instant::now();
+    let preview: Vec<String> = ansi.lines().map(str::to_string).collect();
+    Stages {
+        text_ms,
+        parse_ms,
+        lint_ms,
+        render_ms,
+        split_ms: ms(t.elapsed()),
+        issues,
+        lines: preview.len(),
+    }
+}
+
+/// Серия правок: медиана «нажатие → кадр» по RUNS повторам и разбивка
+/// по ступеням на нетронутом документе.
+fn measure(doc: &str, parser: &MdParser, profile: Profile) -> (f64, Stages) {
+    let mut frames = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        frames.push(frame_after_keypress(&mut editor_with(doc), parser, profile));
+    }
+    (
+        median(&mut frames),
+        breakdown(&editor_with(doc), parser, profile),
+    )
+}
+
 #[test]
 #[ignore]
 fn bench_1mb_keystroke_to_frame() {
     let doc = big_doc(1_000_000);
     let mb = doc.len() as f64 / 1e6;
     let parser = MdParser::new();
-    let opts = RenderOpts {
-        profile: Profile::Plain,
-        width: 60,
-        wrap: true,
-        osc8: false,
-    };
-
     // прогрев (страницы памяти, ветви)
     let _ = parser.parse_with_mask(&doc);
 
-    // 1) parse_with_mask — 2 прохода + маска заборов (то, что делает каждая правка)
-    let t = Instant::now();
-    let (html, mask) = parser.parse_with_mask(&doc);
-    let parse_ms = t.elapsed().as_secs_f64() * 1e3;
-
-    // 2) lint (тоже на каждой правке)
-    let t = Instant::now();
-    let issues = lint(&doc, &mask, parser.tabs());
-    let lint_ms = t.elapsed().as_secs_f64() * 1e3;
-
-    // 3) render: HTML → токенизация → блоки → ANSI на ширину панели (60)
-    let t = Instant::now();
-    let ansi = render(&html, &opts);
-    let render_ms = t.elapsed().as_secs_f64() * 1e3;
-    let lines = ansi.lines().count();
-
-    // 4) полный путь «нажатие → кадр»: вставка символа в начало документа
-    //    (худший случай: правка сверху, весь документ переразбирается)
-    let mut doc2 = doc.clone();
-    doc2.insert(0, 'X');
-    let t = Instant::now();
-    let (html2, _) = parser.parse_with_mask(&doc2);
-    let _ = render(&html2, &opts);
-    let keystroke_ms = t.elapsed().as_secs_f64() * 1e3;
-
     println!(
-        "документ: {:.2} МБ, {} строк исходника",
+        "документ: {:.2} МБ, {} строк исходника, превью на {} колонок",
         mb,
-        doc.lines().count()
+        doc.lines().count(),
+        PREVIEW_WIDTH
     );
-    println!(
-        "parse_with_mask: {:.1} мс ({:.1} МБ/с)",
-        parse_ms,
-        mb / (parse_ms / 1e3)
-    );
-    println!("lint ({} находок): {:.1} мс", issues.len(), lint_ms);
-    println!(
-        "render → ANSI: {:.1} мс, строк превью: {}",
-        render_ms, lines
-    );
-    println!(
-        "итог «нажатие → кадр» (вставка в начало, худший случай): {:.1} мс",
-        keystroke_ms
-    );
-    println!(
-        "    из них parse {:.1} мс + render {:.1} мс",
-        {
-            let t = Instant::now();
-            let _ = parser.parse_with_mask(&doc2);
-            t.elapsed().as_secs_f64() * 1e3
-        },
-        {
-            let t = Instant::now();
-            let _ = render(&html2, &opts);
-            t.elapsed().as_secs_f64() * 1e3
+    let mut parse_ms = 0.0;
+    for profile in [Profile::Plain, Profile::C256] {
+        let (frame, s) = measure(&doc, &parser, profile);
+        if profile == Profile::C256 {
+            parse_ms = s.parse_ms;
         }
-    );
+        println!(
+            "{:?}: нажатие → кадр (медиана из {}, вставка в начало): {:.1} мс",
+            profile, RUNS, frame
+        );
+        println!(
+            "    из них: буфер → текст {:.1} мс, parse {:.1} мс, lint {:.1} мс ({} находок), \
+             render {:.1} мс, нарезка строк {:.1} мс ({} строк)",
+            s.text_ms, s.parse_ms, s.lint_ms, s.issues, s.render_ms, s.split_ms, s.lines
+        );
+        assert!(
+            frame <= FRAME_BUDGET_MS,
+            "{:?}: нажатие → кадр {:.1} мс — бюджет {} мс; сначала профиль, потом оптимизация",
+            profile,
+            frame,
+            FRAME_BUDGET_MS
+        );
+    }
     assert!(
-        parse_ms < 5000.0,
-        "парсинг мегабайта не должен занимать секунды"
+        parse_ms <= PARSE_BUDGET_MS,
+        "parse {:.1} мс — бюджет {} мс",
+        parse_ms,
+        PARSE_BUDGET_MS
     );
 }
 
@@ -132,25 +201,12 @@ fn bench_readme_scale() {
     let doc = big_doc(20_000);
     let parser = MdParser::new();
     let _ = parser.parse_with_mask(&doc);
-    let t = Instant::now();
-    let (html, _) = parser.parse_with_mask(&doc);
-    let parse_ms = t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    let ansi = render(
-        &html,
-        &RenderOpts {
-            profile: Profile::Plain,
-            width: 60,
-            wrap: true,
-            osc8: false,
-        },
-    );
-    let render_ms = t.elapsed().as_secs_f64() * 1e3;
-    println!(
-        "документ 20 КБ: parse {:.2} мс + render {:.2} мс = {:.2} мс на нажатие, строк: {}",
-        parse_ms,
-        render_ms,
-        parse_ms + render_ms,
-        ansi.lines().count()
-    );
+    for profile in [Profile::Plain, Profile::C256] {
+        let (frame, s) = measure(&doc, &parser, profile);
+        println!(
+            "документ 20 КБ, {:?}: parse {:.2} + lint {:.2} + render {:.2} + нарезка {:.2} мс; \
+             нажатие → кадр (медиана из {}): {:.2} мс",
+            profile, s.parse_ms, s.lint_ms, s.render_ms, s.split_ms, RUNS, frame
+        );
+    }
 }
