@@ -231,6 +231,11 @@ impl FileTree {
     pub fn nodes_built(&self) -> usize {
         self.nodes_built
     }
+
+    /// Каталог-корень дерева (для отображения в диалоге).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -189,12 +189,17 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
                     t.refresh_preview();
                 }
                 Key::Ctrl('o') => {
-                    // корень дерева — каталог открытого файла
-                    let dir = t
+                    // корень дерева — каталог открытого файла. Осторожно:
+                    // при относительном имени «x.md» parent() даёт ПУСТОЙ путь,
+                    // read_dir("") молча фейлится и дерево остаётся пустым —
+                    // поэтому пустой parent заменяется на «.» и канонизируется
+                    let raw_dir = t
                         .path
                         .as_ref()
-                        .and_then(|p| p.parent().map(Path::to_path_buf))
-                        .unwrap_or_else(|| PathBuf::from("."));
+                        .and_then(|p| p.parent())
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let dir = fs::canonicalize(raw_dir).unwrap_or_else(|_| raw_dir.to_path_buf());
                     match FileTree::build(&dir) {
                         Ok(mut tree) => {
                             // фильтр сразу по расширению markdown
@@ -461,10 +466,22 @@ fn draw_dialog(t: &mut Tui, frame: &mut String) {
     frame.push_str(&filter_text);
     frame.push_str(RESET);
 
-    // строки дерева
+    // путь корня — чтобы было понятно, откуда дерево
+    frame.push_str(&format!("\x1b[{};{}H", top + 3, left + 2));
+    frame.push_str(&dim);
+    let root_line = format!(" корень: {}", dialog.root().display());
+    frame.push_str(
+        &root_line
+            .chars()
+            .take(w.saturating_sub(3))
+            .collect::<String>(),
+    );
+    frame.push_str(RESET);
+
+    // строки дерева (на строку ниже из-за пути корня)
     let rows = dialog.rows();
-    let tree_top = top + 3;
-    let tree_h = h.saturating_sub(4); // фильтр + подсказка + рамки
+    let tree_top = top + 4;
+    let tree_h = h.saturating_sub(5); // фильтр + корень + подсказка + рамки
     let sel_row = dialog.selected.min(rows.len().saturating_sub(1));
     let vis_top = sel_row
         .saturating_sub(tree_h.saturating_sub(1))
@@ -477,7 +494,13 @@ fn draw_dialog(t: &mut Tui, frame: &mut String) {
             frame.push_str(sel);
         }
         let indent = "  ".repeat(r.depth + usize::from(!r.up));
-        let marker = if r.is_dir { "▸ " } else { "  " };
+        let marker = if r.up {
+            String::new()
+        } else if r.is_dir {
+            "▸ ".to_string()
+        } else {
+            "  ".to_string()
+        };
         let full = format!("{indent}{marker}{}", r.name);
         let n = full.chars().count();
         let name = if n > name_max {
@@ -598,9 +621,11 @@ fn draw(t: &mut Tui) -> Result<(), String> {
     // курсор: в диалоге — конец строки фильтра, иначе позиция редактора
     if t.dialog.is_some() {
         let (top, left) = dialog_origin(t);
+        // метка кириллическая — считаем СИМВОЛАМИ, не байтами
+        let filter_label_chars = " фильтр: ".chars().count();
         let filter_col = left
             + 2
-            + " фильтр: ".len()
+            + filter_label_chars
             + t.dialog
                 .as_ref()
                 .map(|d| d.filter.chars().count())

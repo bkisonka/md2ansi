@@ -201,6 +201,40 @@ def main():
     except OSError:
         pass
 
+    # четвёртый прогон: ОТНОСИТЕЛЬНЫЙ путь — дерево не должно пустеть
+    # (регрессия: parent() у «x.md» даёт пустой путь, read_dir("") фейлился)
+    rel_dir = HOME_TEST + "/relative"
+    shutil.rmtree(rel_dir, ignore_errors=True)
+    os.makedirs(rel_dir)
+    open(rel_dir + "/заметка.md", "w").write("# Относительный\n")
+    prev_cwd = os.getcwd()
+    os.chdir(rel_dir)
+    pid, fd = spawn("заметка.md")
+    os.chdir(prev_cwd)
+    buf = bytearray()
+    pump = make_pump(fd, buf)
+    pump(1.5)
+    key(fd, buf, b"\x0f", 0.8)
+    frame6 = bytes(buf).decode("utf-8", errors="replace")
+    results["Ctrl+O: относительный путь — файл виден"] = "заметка.md" in frame6[-3000:]
+    results["Ctrl+O: корень показан"] = "корень:" in frame6[-3000:]
+    time.sleep(0.3)
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        alive = done == 0
+    except ChildProcessError:
+        alive = False
+    if alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
     ok = True
     for name, res in results.items():
         print(("PASS " if res else "FAIL ") + name)
