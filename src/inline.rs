@@ -5,8 +5,15 @@
 //! фланкинга (открытия/закрытия), стек пар, правило «сумма длин кратна трём».
 //! Приоритеты — как в эталоне, из порядка сканирования слева направо:
 //! скобки ссылки не закрываются внутри код-спанов и автоссылок.
+//!
+//! Сверх порта — формулы `$…$` и `$$…$$` (правила — в `math_span`): узел
+//! целиком, содержимое дословно. Порядок сканирования задаёт и приоритет:
+//! что встретилось раньше, то и поглощает — `` `$x$` `` — код-спан,
+//! `` $`x`$ `` — формула.
 
-use crate::blocks::Refs;
+use std::cell::RefCell;
+
+use crate::blocks::{Mask, Refs};
 use crate::entities::{decode_entities, decode_entity};
 use crate::util::{
     contains_unescaped_bracket, encode_uri, esc, is_js_ws, js_trim, normalize_label, safe_href,
@@ -68,7 +75,7 @@ fn js_unit_next(raw: &str, byte_idx: usize) -> char {
 fn is_special(b: u8) -> bool {
     matches!(
         b,
-        b'\\' | b'`' | b'<' | b'_' | b'~' | b'[' | b'*' | b'&' | b'\n'
+        b'\\' | b'`' | b'<' | b'_' | b'~' | b'[' | b'*' | b'&' | b'\n' | b'$'
     )
 }
 
@@ -85,16 +92,71 @@ fn trim_trailing_sp(text: &mut String) {
     }
 }
 
-pub fn render_inline(raw: &str, refs: &Refs) -> String {
-    render_inline_depth(raw, refs, 0)
+/// Инлайн-разбор; `lint` — куда отчётывать непарные открывающие `$`
+/// (линтеру; `None` — отчёт не нужен).
+pub fn render_inline_tracked(raw: &str, refs: &Refs, lint: Option<DollarLint<'_>>) -> String {
+    render_inline_depth(raw, refs, 0, lint)
 }
 
-pub fn render_inline_depth(raw: &str, refs: &Refs, depth: usize) -> String {
+/// Канал связи инлайн-разбора с линтером: куда попал непарный открывающий `$`.
+/// Строка считается по переводам текста блока и через `origin` контейнера
+/// становится строкой документа.
+#[derive(Clone, Copy)]
+pub struct DollarLint<'a> {
+    /// текст блока верхнего уровня — переводы в нём делят блок на строки
+    raw: &'a str,
+    /// начало сканируемого текста внутри `raw` (текст ссылки, alt картинки)
+    base: usize,
+    /// строки блока → строки документа
+    origin: &'a [i64],
+    mask: &'a RefCell<Mask>,
+}
+
+impl<'a> DollarLint<'a> {
+    /// Канал для текста блока `raw`, строки которого идут в документе как `origin`.
+    pub fn new(raw: &'a str, origin: &'a [i64], mask: &'a RefCell<Mask>) -> Self {
+        Self {
+            raw,
+            base: 0,
+            origin,
+            mask,
+        }
+    }
+
+    /// Тот же канал для сканируемого текста, лежащего в `raw` с позиции `base`.
+    fn at(&self, base: usize) -> Self {
+        Self { base, ..*self }
+    }
+
+    /// Непарный открывающий `$` в позиции `at`; `price` — сразу за ним цифра
+    /// (похоже на цену, а не на формулу: линтер такие не считает ошибкой).
+    fn unclosed(&self, at: usize, price: bool) {
+        let line = self.raw[..self.base + at].matches('\n').count();
+        if let Some(&o) = self.origin.get(line) {
+            if o >= 0 {
+                self.mask
+                    .borrow_mut()
+                    .unclosed_dollar
+                    .push((o as usize, price));
+            }
+        }
+    }
+}
+
+fn render_inline_depth(
+    raw: &str,
+    refs: &Refs,
+    depth: usize,
+    lint: Option<DollarLint<'_>>,
+) -> String {
     let mut nodes: Vec<Node> = Vec::new();
     let mut text = String::new();
     let mut delims = 0usize;
     let b = raw.as_bytes();
     let mut i = 0usize;
+    // начиная с этой позиции закрывающего `$` нет — по одной на длину серии;
+    // без этого абзац из сплошных непарных `$` разбирался бы квадратично
+    let mut no_closer_from = [usize::MAX; 2];
     while i < b.len() {
         let jump = (i..b.len()).find(|&j| is_special(b[j]));
         let Some(j) = jump else {
@@ -227,7 +289,7 @@ pub fn render_inline_depth(raw: &str, refs: &Refs, depth: usize) -> String {
             }
             let is_img = i > 0 && b[i - 1] == b'!' && bangs % 2 == 0;
             let li = if depth < 30 {
-                parse_link_at(raw, i, refs, depth, is_img)
+                parse_link_at(raw, i, refs, depth, is_img, lint)
             } else {
                 None
             };
@@ -242,6 +304,36 @@ pub fn render_inline_depth(raw: &str, refs: &Refs, depth: usize) -> String {
             }
             text.push('[');
             i += 1;
+            continue;
+        }
+        // формула: $…$ или $$…$$ — один узел, содержимое дословно
+        if c == b'$' {
+            let mut n = 0usize;
+            while b.get(i + n) == Some(&b'$') {
+                n += 1;
+            }
+            let opener = dollar_opener(b, i, n);
+            let end = if opener {
+                math_span(raw, i, n, &mut no_closer_from[n - 1])
+            } else {
+                None
+            };
+            match end {
+                Some(end) => {
+                    flush_text(&mut nodes, &mut text);
+                    nodes.push(Node::Html(math_html(&raw[i..end])));
+                    i = end;
+                }
+                None => {
+                    if opener {
+                        if let Some(lint) = lint {
+                            lint.unclosed(i, b.get(i + n).is_some_and(|d| d.is_ascii_digit()));
+                        }
+                    }
+                    text.push_str(&esc(&raw[i..i + n]));
+                    i += n;
+                }
+            }
             continue;
         }
         // серии разделителей акцентов
@@ -423,6 +515,97 @@ fn resolve_delims(nodes: &mut Vec<Node>) {
     }
 }
 
+/* ===== Формулы ===== */
+
+/// Открывающий `$` может начать формулу, только если за ним стоит непробельный
+/// символ (конец текста — тоже «пробел», как во flanking-правилах спеки);
+/// серия из 3+ долларов — литерал.
+fn dollar_opener(b: &[u8], i: usize, n: usize) -> bool {
+    n <= 2 && matches!(b.get(i + n), Some(c) if !c.is_ascii_whitespace())
+}
+
+/// Формула с открывающей серией из n (1 или 2) долларов в позиции i: конец
+/// узла — сразу за закрывающей серией, либо None. Правила (как у Pandoc):
+/// содержимое непустое; перед закрывающим — не пробельный символ, после —
+/// не цифра (иначе «US$5 и CA$10» было бы формулой); `\X` внутри
+/// пропускается, так что `\$` — не разделитель.
+///
+/// `no_closer_from` — позиция, начиная с которой закрывающей серии этой
+/// длины точно нет. Неудачный поиск покрывает весь хвост текста, и всякий
+/// поздний открывающий той же длины ищет в уже проверенном: достаточно
+/// вернуть None сразу.
+fn math_span(raw: &str, i: usize, n: usize, no_closer_from: &mut usize) -> Option<usize> {
+    let b = raw.as_bytes();
+    if !dollar_opener(b, i, n) {
+        return None;
+    }
+    let from = i + n;
+    if from >= *no_closer_from {
+        return None;
+    }
+    let mut j = from;
+    while j < b.len() {
+        if b[j] == b'\\' && j + 1 < b.len() {
+            j += 2;
+            continue;
+        }
+        if b[j] == b'$' {
+            let mut m = 0;
+            while b.get(j + m) == Some(&b'$') {
+                m += 1;
+            }
+            if m >= n
+                && j > from
+                && !matches!(b[j - 1], b' ' | b'\t' | b'\n')
+                && !b.get(j + n).is_some_and(|d| d.is_ascii_digit())
+            {
+                return Some(j + n);
+            }
+            j += m;
+            continue;
+        }
+        j += 1;
+    }
+    *no_closer_from = from;
+    None
+}
+
+/// Мягкий перенос строки внутри формулы — пробел, как у текста абзаца:
+/// пробелы по краям строки убираются. Иное содержимое не трогается.
+fn softbreaks_to_spaces(s: &str) -> String {
+    if !s.contains('\n') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut after_break = false;
+    for ch in s.chars() {
+        match ch {
+            '\n' => {
+                while out.ends_with([' ', '\t']) {
+                    out.pop();
+                }
+                out.push(' ');
+                after_break = true;
+            }
+            ' ' | '\t' if after_break => {}
+            _ => {
+                after_break = false;
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Узел формулы: разметка целиком, с разделителями; в HTML — код с языком
+/// math (та же роль, что у забора ```math), без обработки содержимого.
+fn math_html(span: &str) -> String {
+    format!(
+        "<code class=\"language-math\">{}</code>",
+        esc(&softbreaks_to_spaces(span))
+    )
+}
+
 /* ===== Код-спаны и автоссылки ===== */
 
 /// Находит закрывающую серию из ровно n кавычек; -1, если её нет.
@@ -543,6 +726,7 @@ fn parse_link_at(
     refs: &Refs,
     depth: usize,
     is_img: bool,
+    lint: Option<DollarLint<'_>>,
 ) -> Option<LinkParsed> {
     let b = raw.as_bytes();
     let pos = i + 1;
@@ -759,14 +943,17 @@ fn parse_link_at(
         None => String::new(),
     };
     if is_img {
-        let alt = inline_text(label, refs, depth + 1);
+        // непарные `$` в alt и тексте ссылки считаются от начала метки
+        let inner = lint.map(|l| l.at(pos));
+        let alt = inline_text(label, refs, depth + 1, inner);
         return Some(LinkParsed {
             html: format!("<img src=\"{}\" alt=\"{}\"{t} />", esc(&href), esc(&alt)),
             end,
         });
     }
     // ссылка не может содержать другую ссылку: внутренняя имеет приоритет
-    let label_html = render_inline_depth(label, refs, depth + 1);
+    let inner = lint.map(|l| l.at(pos));
+    let label_html = render_inline_depth(label, refs, depth + 1, inner);
     if let Some(p) = label_html.find("<a") {
         let after = label_html[p + 2..].chars().next();
         if after == Some('>') || after.is_some_and(is_js_ws) {
@@ -781,8 +968,8 @@ fn parse_link_at(
 
 /// inlineText (md-editor.js:487–495): текстовая проекция инлайнов для alt
 /// картинок — вложенные картинки дают свой alt, жёсткий перенос — как \n.
-fn inline_text(raw: &str, refs: &Refs, depth: usize) -> String {
-    let html = render_inline_depth(raw, refs, depth);
+fn inline_text(raw: &str, refs: &Refs, depth: usize, lint: Option<DollarLint<'_>>) -> String {
+    let html = render_inline_depth(raw, refs, depth, lint);
     // 1) <img …/> → содержимое их alt (расшифрованное)
     let mut with_alt = String::with_capacity(html.len());
     {
@@ -850,7 +1037,7 @@ mod tests {
     use super::*;
 
     fn r(s: &str) -> String {
-        render_inline(s, &Refs::default())
+        render_inline_tracked(s, &Refs::default(), None)
     }
 
     fn r_ref(s: &str, refs: &[(&str, &str)]) -> String {
@@ -864,7 +1051,169 @@ mod tests {
                 },
             );
         }
-        render_inline(s, &rr)
+        render_inline_tracked(s, &rr, None)
+    }
+
+    /// Формула — узел с дословной разметкой.
+    fn m(inner: &str) -> String {
+        format!("<code class=\"language-math\">{inner}</code>")
+    }
+
+    /// Инлайн-разбор с отчётом непарных `$`: только находки (строка, цифра).
+    fn unclosed(s: &str) -> Vec<(usize, bool)> {
+        let mask = RefCell::new(Mask::default());
+        let origin: Vec<i64> = (0..=s.matches('\n').count()).map(|k| k as i64).collect();
+        let _ = render_inline_tracked(
+            s,
+            &Refs::default(),
+            Some(DollarLint::new(s, &origin, &mask)),
+        );
+        mask.into_inner().unclosed_dollar
+    }
+
+    #[test]
+    fn math_spans() {
+        assert_eq!(r("$x^2$"), m("$x^2$"));
+        assert_eq!(r("$x$ и $y$"), format!("{} и {}", m("$x$"), m("$y$")));
+        // содержимое дословно: акценты, экранирования и entities не разбираются
+        assert_eq!(
+            r("$*a* \\alpha &amp; <b>$"),
+            m("$*a* \\alpha &amp;amp; &lt;b&gt;$")
+        );
+        // формула может начинаться с цифры
+        assert_eq!(r("$2 + 2 = 4$"), m("$2 + 2 = 4$"));
+        // $$…$$ в тексте — та же формула, дословно с обеими парами
+        assert_eq!(r("a $$x^2$$ b"), format!("a {} b", m("$$x^2$$")));
+        assert_eq!(
+            r("$$x$$$"),
+            format!("{}$", m("$$x$$")),
+            "остаток серии — литерал"
+        );
+    }
+
+    #[test]
+    fn dollars_without_a_pair_are_literal() {
+        // цены — не формулы: закрывающий не после пробела и не перед цифрой
+        assert_eq!(r("I have $5 and $10."), "I have $5 and $10.");
+        assert_eq!(r("US$5 и CA$10"), "US$5 и CA$10");
+        assert_eq!(r("20$ and 30$"), "20$ and 30$");
+        // открывающий — не перед пробельным символом (конец текста в их числе)
+        assert_eq!(r("$ x$"), "$ x$");
+        assert_eq!(r("$$"), "$$");
+        assert_eq!(
+            r("цена: $$5"),
+            "цена: $$5",
+            "пара без закрывающей — литерал"
+        );
+        // закрывающий — не после пробельного и не перед цифрой
+        assert_eq!(r("$x $"), "$x $");
+        assert_eq!(r("$x\n$"), "$x\n$", "перенос строки перед закрывающим");
+        assert_eq!(r("$x$2"), "$x$2");
+        // серия из 3+ долларов — литерал
+        assert_eq!(r("$$$x$$$"), "$$$x$$$");
+    }
+
+    /// Примеры официального spec-набора, где встречается `$` (№12, 354, 650):
+    /// всюду одиночный доллар — расширение их не затрагивает.
+    #[test]
+    fn spec_dollars_stay_literal() {
+        assert_eq!(r("*$*alpha."), "*$*alpha.");
+        assert_eq!(r("hello $.;'there"), "hello $.;'there");
+        assert_eq!(r("\\$"), "$");
+        assert_eq!(r("\\$\\%"), "$%");
+    }
+
+    #[test]
+    fn math_and_escapes() {
+        // `\$` внутри формулы — не разделитель
+        assert_eq!(r("$a \\$ b$"), m("$a \\$ b$"));
+        assert_eq!(
+            r("$a \\$ b"),
+            "$a $ b",
+            "и не закрывает оборванную: вне формулы `\\$` — обычное экранирование"
+        );
+        // экранированный доллар не открывает; `\\` — литерал, за ним формула
+        assert_eq!(r("\\$x$"), "$x$");
+        assert_eq!(r("\\\\$x$"), format!("\\{}", m("$x$")));
+    }
+
+    #[test]
+    fn math_precedence() {
+        // что встретилось раньше при сканировании, то и поглощает
+        assert_eq!(r("`$x$`"), "<code>$x$</code>", "код-спан раньше");
+        assert_eq!(r("$`x`$"), m("$`x`$"), "формула раньше");
+        assert_eq!(r("*$x$*"), format!("<em>{}</em>", m("$x$")));
+        assert_eq!(r("$*a*$"), m("$*a*$"), "акценты внутри формулы — дословно");
+        assert_eq!(
+            r("[ссылка $x^2$](/url)"),
+            format!("<a href=\"/url\">ссылка {}</a>", m("$x^2$"))
+        );
+    }
+
+    #[test]
+    fn softbreak_inside_math_is_a_space() {
+        // мягкий перенос внутри формулы — пробел, как у текста абзаца;
+        // пробелы по краям строк убираются, остальное содержимое дословно
+        assert_eq!(r("$a +\nb$"), m("$a + b$"));
+        assert_eq!(
+            r("$a +  \nb$"),
+            m("$a + b$"),
+            "жёсткий перенос — тот же пробел"
+        );
+        assert_eq!(
+            r("$a  +  \n\t b$"),
+            m("$a  + b$"),
+            "внутри строки пробелы сохраняются, по краям строк убираются все"
+        );
+    }
+
+    #[test]
+    fn unclosed_dollars_are_reported() {
+        assert_eq!(unclosed("$x$"), vec![]);
+        // (строка, сразу за `$` цифра)
+        assert_eq!(unclosed("a $x b"), vec![(0, false)]);
+        assert_eq!(
+            unclosed("$100 и $200"),
+            vec![(0, true), (0, true)],
+            "каждый открывающий — своя запись"
+        );
+        // строка открывающего, не первая строка абзаца
+        assert_eq!(
+            unclosed("a\nb $x\nc $5 $y"),
+            vec![(1, false), (2, true), (2, false)]
+        );
+        // в тексте ссылки, в alt картинки и в несостоявшейся ссылке
+        assert_eq!(unclosed("[a $x](/u)"), vec![(0, false)]);
+        assert_eq!(unclosed("![a\nb $x](/i.png)"), vec![(1, false)]);
+        assert_eq!(unclosed("[a $x](javascript:q)"), vec![(0, false)]);
+        // конец текста — не открывающий
+        assert_eq!(unclosed("$$"), vec![]);
+    }
+
+    #[test]
+    fn later_opener_is_searched_after_a_failed_one() {
+        // `$$a` без пары не отменяет поиск для позднейшей `$b$`: отказ
+        // запоминается отдельно для серий из одного и из двух долларов
+        assert_eq!(r("$$a $b$$1"), format!("$$a {}$1", m("$b$")));
+        // `$$a` — непарный открывающий, `$1` — второй, сразу за ним цифра
+        assert_eq!(unclosed("$$a $b$$1"), vec![(0, false), (0, true)]);
+    }
+
+    #[test]
+    fn many_unclosed_dollars_are_linear() {
+        // абзац из одних непарных открывающих: без запоминания отказа каждый
+        // из них просматривал бы весь хвост — квадратично
+        let text = "$a ".repeat(40_000);
+        let t = std::time::Instant::now();
+        let found = unclosed(&text);
+        assert_eq!(found.len(), 40_000, "каждый открывающий отчётнут");
+        assert!(found.iter().all(|&(line, price)| line == 0 && !price));
+        assert!(
+            t.elapsed().as_secs() < 5,
+            "абзац с {} непарными `$` разбирался {:?}",
+            found.len(),
+            t.elapsed()
+        );
     }
 
     #[test]

@@ -19,11 +19,13 @@ use md2ansi::MdParser;
 const VERSION: &str = concat!(
     "md2ansi ",
     env!("CARGO_PKG_VERSION"),
-    " — CommonMark 0.31.2 + GFM-таблицы/зачёркивание (573/573)"
+    " — CommonMark 0.31.2 + GFM-таблицы/зачёркивание + формулы (573/573)"
 );
 
 const HELP: &str = "\
 md2ansi — Markdown → ANSI для терминала (порт парсера md-reader)
+Синтаксис: CommonMark + GFM-таблицы и зачёркивание; формулы $…$ и $$…$$
+распознаются и выводятся дословно (не вычисляются и не рисуются).
 
 ИСПОЛЬЗОВАНИЕ:
     md2ansi [ФАЙЛ…] [ФЛАГИ]        без файлов или с «-» — читает stdin
@@ -283,7 +285,9 @@ fn run(args: &Args) -> i32 {
     if args.fix {
         let mut buf = String::new();
         for (name, src) in &sources {
-            let fixed = md2ansi::lint::fix(src);
+            // какие строки — дословные (блоки формул), знает только парсер
+            let (_, mask) = parser.parse_with_mask(src);
+            let fixed = md2ansi::lint::fix(src, &mask);
             if args.write {
                 if *name == "-" {
                     eprintln!("md2ansi: --write нельзя применить к stdin (вывод в stdout)");

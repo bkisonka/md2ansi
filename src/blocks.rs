@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 
-use crate::inline::render_inline;
+use crate::inline::{render_inline_tracked, DollarLint};
 use crate::tabs::Tabs;
 use crate::util::{
     contains_unescaped_bracket, esc, is_blank_line, js_trim, normalize_label, unescape_string,
@@ -30,12 +30,22 @@ pub struct RefDef {
     pub title: Option<String>,
 }
 
-/* ===== Маска заборов для линтера (M5) ===== */
+/* ===== Маска дословных зон для линтера (M5) ===== */
 
 #[derive(Default)]
 pub struct Mask {
+    /// строки внутри кода: забор или блок с отступом
     pub fenced: Vec<bool>,
     pub unclosed: Vec<usize>,
+    /// строки внутри блока формулы `$$` — та же дословная зона, что и забор
+    pub math: Vec<bool>,
+    /// незакрытый блок формулы: (строка открывателя, строка сразу за блоком) —
+    /// абсолютные; вторая нужна автофиксу, чтобы поставить закрывающую
+    pub unclosed_math: Vec<(usize, usize)>,
+    /// непарный открывающий `$` в абзаце, заголовке или ячейке: (абсолютная
+    /// строка, сразу за `$` цифра — похоже на цену); с повторами — по числу
+    /// открывающих
+    pub unclosed_dollar: Vec<(usize, bool)>,
 }
 
 pub struct BlockCtx<'c> {
@@ -318,7 +328,7 @@ pub fn para_open_after(l: &str) -> bool {
         if s.as_bytes().starts_with(b"    ") {
             return false;
         }
-        if crate::blocks::fence_at(s).is_some() {
+        if crate::blocks::fence_at(s).is_some() || math_open_at(s).is_some() {
             return false;
         }
         if atx_head_ws(s) {
@@ -346,9 +356,9 @@ pub fn para_open_after(l: &str) -> bool {
 
 /// Прерыватели (md-editor.js:691–707): блок кода с отступом прервать абзац не
 /// может; нумерованный список — только со стартовым номером 1; маркированный —
-/// только непустым пунктом.
+/// только непустым пунктом. Блок формулы прерывает абзац как забор.
 pub fn interrupts_non_list(l: &str, next: Option<&str>) -> bool {
-    if fence_at(l).is_some() {
+    if fence_at(l).is_some() || math_open_at(l).is_some() {
         return true;
     }
     if atx_interrupt(l) {
@@ -745,6 +755,92 @@ pub fn closes_fence(line: &str, f: &Fence) -> bool {
     k == b.len()
 }
 
+/* ===== Блоки формул ($$): по смыслу — код-фенс ===== */
+
+/// Открывающая строка блока формулы: `$$` с отступом до 3 пробелов — либо
+/// отдельной строкой, либо вместе с закрывающей парой на той же строке.
+pub enum MathOpen<'a> {
+    Multi,
+    /// содержимое однострочного блока — между парами, обрезанное по краям
+    OneLine(&'a str),
+}
+
+/// Позиция сразу за `$$`, открывающей строку (отступ до 3 пробелов).
+fn after_dollars(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut j = 0;
+    while j < 3 && b.get(j) == Some(&b' ') {
+        j += 1;
+    }
+    match b.get(j) {
+        Some(b'$') if b.get(j + 1) == Some(&b'$') => Some(j + 2),
+        _ => None,
+    }
+}
+
+fn only_spaces(s: &str) -> bool {
+    s.bytes().all(|c| c == b' ' || c == b'\t')
+}
+
+/// Закрывающая строка многострочного блока формулы: только `$$` и пробелы.
+pub fn math_close_line(line: &str) -> bool {
+    after_dollars(line).is_some_and(|k| only_spaces(&line[k..]))
+}
+
+/// Первая пара `$$`, перед которой нет обратного слеша: `\X` пропускаются
+/// парами, как в инлайн-сканере формул.
+fn unescaped_dollars(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut j = 0;
+    while j + 1 < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'$' if b[j + 1] == b'$' => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Открывающая строка блока формулы. Серия `$$`, за которой идёт текст,
+/// открывает блок только если формула закрывается на той же строке:
+/// закрывающая пара — первая (неэкранированная), после неё только пробелы.
+/// `$$x = 1` без закрывающей — обычный текст, а не блок, иначе строка
+/// прозы, начатая с `$$`, глотала бы всё до конца документа. И две пары
+/// на строке (`$$a$$ и $$b$$`) — абзац с двумя инлайн-формулами, а не
+/// блок, проглотивший текст между ними.
+pub fn math_open_at(line: &str) -> Option<MathOpen<'_>> {
+    let rest = &line[after_dollars(line)?..];
+    if only_spaces(rest) {
+        return Some(MathOpen::Multi);
+    }
+    let close = unescaped_dollars(rest)?;
+    if !only_spaces(&rest[close + 2..]) {
+        return None;
+    }
+    Some(MathOpen::OneLine(trim_end_sp(
+        rest[..close].trim_start_matches([' ', '\t']),
+    )))
+}
+
+/// Содержимое дословного блока (забор кода, блок формулы): строки теряют
+/// отступ до уровня открывателя.
+fn verbatim_content(tabs: &Tabs, buf: &[&String], indent: usize) -> String {
+    let content: Vec<String> = buf
+        .iter()
+        .map(|l| {
+            let ex = tabs.expand(l);
+            let lead = leading_spaces(&ex);
+            ex[lead.min(indent)..].to_string()
+        })
+        .collect();
+    format!(
+        "{}{}",
+        content.join("\n"),
+        if content.is_empty() { "" } else { "\n" }
+    )
+}
+
 /// splitCells (md-editor.js:504–522): GFM-разбор строки таблицы на ячейки.
 pub fn split_cells(line: &str) -> Vec<String> {
     let mut l = js_trim(line).to_string();
@@ -994,6 +1090,7 @@ fn parse_list(
     let mut para_open = false;
     let mut deep_block = false; // открыт вложенный блок (список/фенс)
     let mut open_fence: Option<Fence> = None;
+    let mut open_math = false; // открыт многострочный блок формулы
     let mut gap_blank = false; // пустые строки идут подряд с последней непустой строки
     let mut i = start;
     while i < lines.len() {
@@ -1016,7 +1113,7 @@ fn parse_list(
             let origin = origin_at(ctx, i);
             let c = cur.as_mut().unwrap();
             c.origin.push(origin);
-            c.kinds.push(if open_fence.is_some() {
+            c.kinds.push(if open_fence.is_some() || open_math {
                 Kind::Fence
             } else if deep_block {
                 Kind::Deep
@@ -1046,11 +1143,21 @@ fn parse_list(
                     open_fence = None;
                     deep_block = false;
                 }
+            } else if open_math {
+                // блок формулы, как и забор, закрыт своей строкой-делителем
+                if math_close_line(&inner) {
+                    open_math = false;
+                    deep_block = false;
+                }
             } else if let Some(f) = fence_at(&inner) {
                 deep_block = true;
                 open_fence = Some(f);
             } else {
-                deep_block = if indent > c.col {
+                // однострочный блок формулы открывается и закрывается той же строкой
+                open_math = matches!(math_open_at(&inner), Some(MathOpen::Multi));
+                deep_block = if open_math {
+                    true
+                } else if indent > c.col {
                     deep_block
                 } else {
                     is_list_marker_line(&inner)
@@ -1090,6 +1197,7 @@ fn parse_list(
             }
             // deep_block переустанавливается ниже по первому содержимому пункта
             open_fence = None;
+            open_math = false;
             gap_blank = false;
             if let Some(old) = cur.take() {
                 items.push(old);
@@ -1118,6 +1226,10 @@ fn parse_list(
             if let Some(f) = fence_at(&first_content) {
                 deep_block = true;
                 open_fence = Some(f);
+            } else if matches!(math_open_at(&first_content), Some(MathOpen::Multi)) {
+                // многострочный блок формулы в первой строке пункта
+                deep_block = true;
+                open_math = true;
             } else {
                 deep_block = is_list_marker_line(&first_content);
             }
@@ -1260,20 +1372,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                     buf.pop();
                 }
             }
-            let content: Vec<String> = buf
-                .iter()
-                .map(|l| {
-                    let ex = tabs.expand(l);
-                    let lead = leading_spaces(&ex);
-                    // содержимое теряет отступ до уровня открывающего забора
-                    ex[lead.min(fence_indent)..].to_string()
-                })
-                .collect();
-            let joined = format!(
-                "{}{}",
-                content.join("\n"),
-                if content.is_empty() { "" } else { "\n" }
-            );
+            let joined = verbatim_content(tabs, &buf, fence_indent);
             // info-строка: экранирования/entities снимаются, берётся первое слово
             let info = unescape_string(trim_end_sp(&f.info));
             let lang = info.split([' ', '\t']).next().unwrap_or("");
@@ -1283,6 +1382,55 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                 format!(" class=\"language-{}\"", esc(lang))
             };
             frags.push(format!("<pre><code{}>{}</code></pre>\n", cls, esc(&joined)));
+            continue;
+        }
+
+        /* --- блок формулы: $$ отдельной строкой или $$…$$ одной строкой --- */
+        if let Some(m) = math_open_at(&line) {
+            let open_idx = i;
+            let mut buf: Vec<&String> = Vec::new();
+            // block_end — строка сразу за блоком: за закрывающей у закрытого,
+            // за последней содержательной строкой у незакрытого (хвостовые
+            // пустые строки поглощены, но закрывающая автофикса идёт до них)
+            let (content, block_end, closed) = match m {
+                // однострочный блок несёт тот же завершающий \n, что многострочный
+                MathOpen::OneLine(content) => {
+                    i += 1;
+                    let content = if content.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{content}\n")
+                    };
+                    (content, i, true)
+                }
+                MathOpen::Multi => {
+                    let indent = leading_spaces(&line);
+                    i += 1;
+                    while i < lines.len() && !math_close_line(&tabs.expand(&lines[i])) {
+                        buf.push(&lines[i]);
+                        i += 1;
+                    }
+                    let closed = i < lines.len();
+                    if closed {
+                        i += 1;
+                    } else {
+                        while buf.last().map(|l| js_trim(l).is_empty()).unwrap_or(false) {
+                            buf.pop();
+                        }
+                    }
+                    let block_end = if closed { i } else { open_idx + 1 + buf.len() };
+                    (verbatim_content(tabs, &buf, indent), block_end, closed)
+                }
+            };
+            mark_math(opts.ctx.as_ref(), open_idx, i, block_end, closed, open_idx);
+            if opts.collect {
+                continue;
+            }
+            // та же роль в HTML, что у забора ```math
+            frags.push(format!(
+                "<pre><code class=\"language-math\">{}</code></pre>\n",
+                esc(&content)
+            ));
             continue;
         }
 
@@ -1328,7 +1476,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
             let lvl = hashes - leading_spaces(&line);
             frags.push(format!(
                 "<h{lvl}>{}</h{lvl}>\n",
-                render_inline(&content, opts.refs)
+                render_inline_in(&content, &opts, i)
             ));
             i += 1;
             continue;
@@ -1418,10 +1566,13 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                         }
                     })
                     .collect();
+                let head_idx = i;
                 i += 2;
-                let mut rows: Vec<Vec<String>> = Vec::new();
+                // строка таблицы — вместе с её номером: инлайн-разбор ячейки
+                // отчётывает непарные `$` в строку документа
+                let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
                 while i < lines.len() && !js_trim(&lines[i]).is_empty() && lines[i].contains('|') {
-                    rows.push(split_cells(&tabs.expand(&lines[i])));
+                    rows.push((i, split_cells(&tabs.expand(&lines[i]))));
                     i += 1;
                 }
                 let mut table = String::from("<table><thead><tr>");
@@ -1430,11 +1581,11 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                     table.push_str(&format!(
                         "<th{}>{}</th>",
                         a.map(|a| format!(" align=\"{a}\"")).unwrap_or_default(),
-                        render_inline(c, opts.refs)
+                        render_inline_in(c, &opts, head_idx)
                     ));
                 }
                 table.push_str("</tr></thead><tbody>");
-                for r in &rows {
+                for (row_idx, r) in &rows {
                     table.push_str("<tr>");
                     for (ci, _) in head.iter().enumerate() {
                         let a = aligns.get(ci).copied().flatten();
@@ -1442,7 +1593,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                         table.push_str(&format!(
                             "<td{}>{}</td>",
                             a.map(|a| format!(" align=\"{a}\"")).unwrap_or_default(),
-                            render_inline(cell, opts.refs)
+                            render_inline_in(cell, &opts, *row_idx)
                         ));
                     }
                     table.push_str("</tr>");
@@ -1464,6 +1615,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
         }
 
         /* --- абзац (+ setext-заголовок) --- */
+        let para_start = i;
         let mut buf: Vec<String> = Vec::new();
         let mut setext_line: isize = -1;
         let mut setext = 0u8;
@@ -1505,6 +1657,8 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
         }
         let eaten = peel_link_defs(&buf, opts.refs);
         let rest = &buf[eaten..];
+        // строки абзаца в документе — с учётом съеденных определений ссылок
+        let first = para_start + eaten;
         if setext_line != -1 && rest.is_empty() {
             // абзац состоял только из определений — подчёркивание остаётся текстом
             i = setext_line as usize;
@@ -1522,11 +1676,11 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                 .join("\n");
             frags.push(format!(
                 "<h{setext}>{}</h{setext}>\n",
-                render_inline(&joined, opts.refs)
+                render_inline_in(&joined, &opts, first)
             ));
             i = setext_line as usize + 1;
         } else {
-            frags.push(render_paragraph(rest, opts.refs, opts.tight));
+            frags.push(render_paragraph(rest, &opts, first));
         }
     }
     // фрагменты склеиваются: блоки уже несут свой \n, tight-абзац — нет
@@ -1563,13 +1717,60 @@ fn mark_fenced(
     }
 }
 
+/// Маска «строки внутри блока формулы» — та же дословная зона, что и забор:
+/// строки `from..to`. Незакрытый блок (`closed == false`) помнится парой
+/// абсолютных строк (открыватель, `block_end`): по ней линтер указывает
+/// строку открытия, а автофикс ставит закрывающую. Контейнер кончился вместе
+/// с блоком — закрывающая идёт сразу за его последней строкой.
+fn mark_math(
+    ctx: Option<&BlockCtx>,
+    from: usize,
+    to: usize,
+    block_end: usize,
+    closed: bool,
+    open: usize,
+) {
+    let Some(ctx) = ctx else { return };
+    let Some(mask) = ctx.mask else { return };
+    let mut m = mask.borrow_mut();
+    for k in from..to {
+        let o = ctx.origin[k];
+        if o >= 0 {
+            m.math[o as usize] = true;
+        }
+    }
+    if closed {
+        return;
+    }
+    let after = match ctx.origin.get(block_end) {
+        Some(&next) => next,
+        None => ctx.origin[block_end - 1] + 1,
+    };
+    m.unclosed_math
+        .push((ctx.origin[open] as usize, after as usize));
+}
+
+/// Инлайн-разбор текста блока, строки которого идут в документе с `first`:
+/// непарные `$` попадают в маску линтера, если она есть.
+fn render_inline_in(raw: &str, opts: &BlockOpts, first: usize) -> String {
+    let lint = opts.ctx.as_ref().and_then(|ctx| {
+        let mask = ctx.mask?;
+        let n = raw.matches('\n').count() + 1;
+        let end = (first + n).min(ctx.origin.len());
+        let origin = &ctx.origin[first.min(end)..end];
+        Some(DollarLint::new(raw, origin, mask))
+    });
+    render_inline_tracked(raw, opts.refs, lint)
+}
+
 /// renderParagraph (md-editor.js:496–503): весь абзац — один инлайн-проход,
-/// акценты и жёсткие переносы работают через границы строк.
-fn render_paragraph(lines: &[String], refs: &Refs, tight: bool) -> String {
+/// акценты и жёсткие переносы работают через границы строк. `first` — первая
+/// строка абзаца в документе.
+fn render_paragraph(lines: &[String], opts: &BlockOpts, first: usize) -> String {
     let mut body = lines.join("\n");
     body = trim_end_sp(&body).to_string();
-    let out = render_inline(&body, refs);
-    if tight {
+    let out = render_inline_in(&body, opts, first);
+    if opts.tight {
         out
     } else {
         format!("<p>{out}</p>\n")
@@ -1656,6 +1857,165 @@ mod tests {
             "<p><a href=\"/url\">text</a></p>\n",
             "определение из pass 1 разрешается в pass 2"
         );
+    }
+
+    /// Блок формулы в HTML — код-блок с языком math.
+    fn math_block(content: &str) -> String {
+        format!("<pre><code class=\"language-math\">{content}</code></pre>\n")
+    }
+
+    /// Инлайн-формула в HTML.
+    fn math_inline(text: &str) -> String {
+        format!("<code class=\"language-math\">{text}</code>")
+    }
+
+    #[test]
+    fn math_blocks() {
+        assert_eq!(p("$$\nx\n$$"), math_block("x\n"));
+        // однострочная форма: содержимое между парами, обрезанное по краям
+        assert_eq!(p("$$x$$"), math_block("x\n"));
+        assert_eq!(p("$$  x  $$"), math_block("x\n"));
+        // отступ до 3 пробелов; содержимое теряет отступ до уровня открывателя
+        assert_eq!(
+            p("  $$\n  a\n   b\n  $$"),
+            math_block("a\n b\n"),
+            "содержимое теряет отступ до уровня открывателя"
+        );
+        // закрывающая — строка из одних `$$` (до 3 пробелов и пробельный хвост)
+        assert_eq!(p("$$\nx $$\n  $$  \n"), math_block("x $$\n"));
+        // 4 пробела — блок кода, а не формула; и закрывающей такая строка не быть
+        assert_eq!(p("    $$\n    x"), "<pre><code>$$\nx\n</code></pre>\n");
+        assert_eq!(p("$$\nx\n    $$\n"), math_block("x\n    $$\n"));
+        // незакрытый — до конца контейнера, хвостовые пустые строки не входят
+        assert_eq!(p("$$\nx\n\n\n"), math_block("x\n"));
+        // пустые строки внутри закрытого блока сохраняются
+        assert_eq!(p("$$\na\n\nb\n$$"), math_block("a\n\nb\n"));
+        // пустой блок
+        assert_eq!(p("$$\n$$"), math_block(""));
+        // прерывает абзац, как забор
+        assert_eq!(
+            p("a\n$$x$$\nb"),
+            format!("<p>a</p>\n{}<p>b</p>\n", math_block("x\n"))
+        );
+        // содержимое дословно: решётки, акценты, ссылки, кавычки и `$` не разбираются
+        assert_eq!(
+            p("$$\n#нет *a* [x](y) `$` \\$ $$x$$\n$$"),
+            math_block("#нет *a* [x](y) `$` \\$ $$x$$\n")
+        );
+    }
+
+    #[test]
+    fn math_blocks_in_containers() {
+        assert_eq!(
+            p("> $$\n> x\n> $$"),
+            format!("<blockquote>\n{}</blockquote>\n", math_block("x\n"))
+        );
+        // ленивая строка не продолжает открытый блок формулы в цитате
+        assert_eq!(
+            p("> $$\nx"),
+            format!("<blockquote>\n{}</blockquote>\n<p>x</p>\n", math_block(""))
+        );
+        assert_eq!(
+            p("- $$\n  x\n  $$"),
+            format!("<ul>\n<li>\n{}</li>\n</ul>\n", math_block("x\n"))
+        );
+        // однострочный блок в первой строке пункта
+        assert_eq!(
+            p("- $$x$$\n- b"),
+            format!(
+                "<ul>\n<li>\n{}</li>\n<li>b</li>\n</ul>\n",
+                math_block("x\n")
+            )
+        );
+        // пустая строка внутри блока формулы не делает список loose — как у забора
+        assert_eq!(
+            p("- $$\n  a\n\n  b\n  $$\n- c"),
+            format!(
+                "<ul>\n<li>\n{}</li>\n<li>c</li>\n</ul>\n",
+                math_block("a\n\nb\n")
+            )
+        );
+        // блок в пункте кончился вместе с пунктом: следующий пункт — на месте
+        assert_eq!(
+            p("- $$\n  x\n- c"),
+            format!(
+                "<ul>\n<li>\n{}</li>\n<li>c</li>\n</ul>\n",
+                math_block("x\n")
+            )
+        );
+    }
+
+    #[test]
+    fn math_inline_in_blocks() {
+        assert_eq!(
+            p("# Формула $x^2$"),
+            format!("<h1>Формула {}</h1>\n", math_inline("$x^2$"))
+        );
+        assert_eq!(
+            p("Заголовок $x$\n==="),
+            format!("<h1>Заголовок {}</h1>\n", math_inline("$x$"))
+        );
+        assert_eq!(
+            p("| $a$ | b |\n|---|---|\n| $c$ | d |"),
+            format!(
+                "<table><thead><tr><th>{}</th><th>b</th></tr></thead>\
+                 <tbody><tr><td>{}</td><td>d</td></tr></tbody></table>\n",
+                math_inline("$a$"),
+                math_inline("$c$")
+            )
+        );
+        // `$$` с текстом, не закрытый на строке, — обычный текст, а не блок:
+        // иначе строка прозы, начатая с `$$`, глотала бы всё до конца документа
+        assert_eq!(p("$$x$$ y"), format!("<p>{} y</p>\n", math_inline("$$x$$")));
+        assert_eq!(
+            p("$$x = 1\n$$"),
+            format!("<p>$$x = 1</p>\n{}", math_block("")),
+            "вторая строка — отдельный незакрытый блок"
+        );
+        // закрывающая пара — первая: две формулы на строке — абзац, а не блок
+        assert_eq!(
+            p("$$a$$ и $$b$$"),
+            format!(
+                "<p>{} и {}</p>\n",
+                math_inline("$$a$$"),
+                math_inline("$$b$$")
+            )
+        );
+        // после первой пары есть текст — не блок, даже если в конце ещё пара
+        assert_eq!(
+            p("$$x$$ y $$"),
+            format!("<p>{} y $$</p>\n", math_inline("$$x$$"))
+        );
+        // три доллара подряд — не пары: текст остаётся текстом
+        assert_eq!(p("$$$a$$$"), "<p>$$$a$$$</p>\n");
+        // экранированный `$` в содержимом — не закрывающая пара: слеш съедает
+        // первый из трёх долларов, закрывающая — последние два
+        assert_eq!(p("$$a\\$$$"), math_block("a\\$\n"));
+        // в коде формулы не ищутся
+        assert_eq!(p("`$x$`\n"), "<p><code>$x$</code></p>\n");
+        assert_eq!(p("```\n$$x$$\n```\n"), "<pre><code>$$x$$\n</code></pre>\n");
+    }
+
+    /// Маска парсера: строки блока формулы и незакрытые блоки.
+    #[test]
+    fn math_mask() {
+        let mask_of = |text: &str| crate::parser::MdParser::new().parse_with_mask(text).1;
+        let m = mask_of("#нет\n$$\n#тоже\n$$\n#нет\n");
+        assert_eq!(m.math, vec![false, true, true, true, false, false]);
+        assert_eq!(m.fenced, vec![false; 6], "формула — не забор кода");
+        assert!(m.unclosed_math.is_empty());
+        // незакрытый: (строка открывателя, строка сразу за содержимым) —
+        // хвостовые пустые строки поглощены, но закрывающая идёт до них
+        assert_eq!(mask_of("$$\nx\n").unclosed_math, vec![(0, 2)]);
+        assert_eq!(mask_of("$$\nx\n\n\n").unclosed_math, vec![(0, 2)]);
+        assert_eq!(
+            mask_of("a\n> $$\n> x\n\nb").unclosed_math,
+            vec![(1, 3)],
+            "в цитате — строка источника"
+        );
+        let m = mask_of("- $$\n  x\n\n- b");
+        assert_eq!(m.unclosed_math, vec![(0, 2)], "в пункте — до конца пункта");
+        assert_eq!(m.math, vec![true, true, false, false]);
     }
 }
 

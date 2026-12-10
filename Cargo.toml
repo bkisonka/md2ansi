@@ -1,10 +1,10 @@
 [package]
 name = "md2ansi"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.70"
 license = "MIT"
-description = "Markdown -> ANSI для терминала: верный порт парсера md-reader (CommonMark 0.31.2 + GFM-таблицы/зачёркивание)"
+description = "Markdown -> ANSI для терминала: верный порт парсера md-reader (CommonMark 0.31.2 + GFM-таблицы/зачёркивание) + формулы"
 publish = false
 
 # Ethos md-reader: без сторонних зависимостей — только std.

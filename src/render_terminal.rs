@@ -32,6 +32,8 @@ struct Run {
     link_end: bool,
     /// жёсткий перенос (<br />)
     br: bool,
+    /// формула ($…$): одно слово, перенос внутри запрещён
+    math: bool,
 }
 
 enum Block {
@@ -113,6 +115,7 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 link: link_stack.last().cloned(),
                 link_end: false,
                 br: false,
+                math: false,
             }
         }};
     }
@@ -321,6 +324,16 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                     },
                 );
             }
+            Ev::Math(text) => {
+                // формула — единый неразрывный узел в роли инлайн-кода. Таб, как
+                // и во всём бегущем тексте, — пробел: сырой таб рвал бы расчёт
+                // ширины; мягкие переносы парсер уже заменил пробелами
+                let mut base = cur_runs!();
+                base.st = merge_style(base.st, Style::code_span());
+                base.text = text.replace('\t', " ");
+                base.math = true;
+                pending.push(base);
+            }
         }
         // атрибут align заголовка обрабатываем на Start
         if let Ev::Start(Tag::Th, attrs) = ev {
@@ -424,6 +437,7 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                     link: None,
                     link_end: false,
                     br: false,
+                    math: false,
                 });
                 decorated.extend_from_slice(runs);
                 &decorated
@@ -478,6 +492,7 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                                 link: None,
                                 link_end: false,
                                 br: false,
+                                math: false,
                             })
                             .collect();
                         emit_line_into(out, &runs, st, opts);
@@ -895,6 +910,7 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
                 link: r.link.clone(),
                 link_end: r.link_end && last,
                 br: false,
+                math: false,
             });
         }
     }
@@ -909,6 +925,14 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
                 toks.push(Tok::Word(std::mem::take(&mut word)));
             }
             toks.push(Tok::Br);
+            continue;
+        }
+        if r.math {
+            // формула — неразрывная ЧАСТЬ слова: пробелы внутри неё слово не
+            // делят, но и склеенный с ней текст (запятая, «см.») не отбивается
+            // от неё — иначе «$x$,» рвётся перед запятой или печатается с
+            // пробелом перед ней. От соседних слов её отделяют их же пробелы
+            word.push(r.clone());
             continue;
         }
         for ch in r.text.chars() {
@@ -959,6 +983,7 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
                 link: None,
                 link_end: false,
                 br: false,
+                math: false,
             }]);
         }
         chunks
@@ -1022,6 +1047,7 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
                                     link: None,
                                     link_end: false,
                                     br: false,
+                                    math: false,
                                 });
                                 cur_w += 1;
                             }
@@ -1159,5 +1185,85 @@ mod tests {
         let out = render_md("# Заголовок\n\n`код`\n", Profile::Plain, 60);
         assert!(out.contains("\x1b[1mЗаголовок\x1b[0m"), "{out:?}");
         assert!(!out.contains("38;"), "цвета в Plain нет: {out:?}");
+    }
+
+    #[test]
+    fn inline_math_is_one_unbreakable_word() {
+        // формула с пробелами переносится только целиком, а не по своему пробелу
+        let out = render_md("слово слово $a + b + c$ хвост\n", Profile::Text, 17);
+        assert_eq!(out, "слово слово\n$a + b + c$ хвост\n");
+        // у края 120 колонок — то же: на следующую строку переходит вся формула
+        // (109 + пробел + 11 клеток формулы = 121 — на одну клетку шире)
+        let md = format!("{} $f(x) = yz$ хвост", "a".repeat(109));
+        assert_eq!(
+            render_md(&md, Profile::Text, 120),
+            format!("{}\n$f(x) = yz$ хвост\n", "a".repeat(109))
+        );
+        // формула длиннее ширины режется по клеткам — как сверхдлинное слово
+        assert_eq!(
+            render_md("$abcdefghijkl$\n", Profile::Text, 10),
+            "$abcdefghi\njkl$\n"
+        );
+        // пересекает строки абзаца — выводится одной строкой
+        assert_eq!(
+            render_md("сумма $a +\nb$ здесь\n", Profile::Text, 60),
+            "сумма $a + b$ здесь\n"
+        );
+        // в заголовке — то же слово (ширина меньше 8 поднимается до 8)
+        assert_eq!(
+            render_md("# сумма $x + y$\n", Profile::Text, 11),
+            "сумма\n$x + y$\n=======\n"
+        );
+        // таб в формуле — пробел, как во всём бегущем тексте
+        assert_eq!(render_md("$a\tb$\n", Profile::Text, 60), "$a b$\n");
+    }
+
+    #[test]
+    fn math_glued_to_text_stays_in_its_word() {
+        // формула — часть слова: склеенная с ней запятая не отбивается
+        // (ни пробелом перед ней, ни разрывом строки) и едет вместе с формулой
+        let out = render_md("корни $x_1 + y_2$, а гипотенуза\n", Profile::Text, 14);
+        assert_eq!(out, "корни\n$x_1 + y_2$, а\nгипотенуза\n");
+        // формула с запятой не помещалась в остаток строки — ушла вниз целиком
+        let out = render_md("корни из $x + y$, далее текст\n", Profile::Text, 13);
+        assert_eq!(out, "корни из\n$x + y$,\nдалее текст\n");
+        // текст без пробела слева — то же слово: переносится вместе, без
+        // вставленного пробела
+        let out = render_md("см.$x$ и ещё слова здесь\n", Profile::Text, 12);
+        assert_eq!(out, "см.$x$ и ещё\nслова здесь\n");
+        // формула, открывающая скобку, не отрывается от неё
+        let out = render_md("значение ($x + y$) равно\n", Profile::Text, 13);
+        assert_eq!(out, "значение\n($x + y$)\nравно\n");
+    }
+
+    #[test]
+    fn math_styles() {
+        // инлайн-формула — в роли инлайн-кода
+        assert_eq!(
+            render_md("$x$ `y`\n", Profile::C256, 60),
+            "\x1b[38;5;179m$x$\x1b[0m \x1b[38;5;179my\x1b[0m\n"
+        );
+        assert_eq!(
+            render_md("*$x$*\n", Profile::C256, 60),
+            "\x1b[3;38;5;179m$x$\x1b[0m\n",
+            "внутри акцента — с его атрибутом"
+        );
+        // блок формулы — как код-блок без языка: серый, с отступом, без переноса
+        let block = "$$\nx #1 `a` 'q' 42\n$$\n";
+        assert_eq!(render_md(block, Profile::Text, 10), "    x #1 `a` 'q' 42\n");
+        assert_eq!(
+            render_md(block, Profile::C256, 60),
+            "    \x1b[38;5;245mx #1 `a` 'q' 42\x1b[0m\n"
+        );
+        // забор ```math — тот же блок: без подсветки «строк» и «чисел»
+        assert_eq!(
+            render_md("```math\nx' = 42\n```\n", Profile::C256, 60),
+            "    \x1b[38;5;245mx' = 42\x1b[0m\n"
+        );
+        // неизвестный язык по-прежнему подсвечивается универсально
+        assert_eq!(
+            render_md("```xml\nx = 42\n```\n", Profile::C256, 60),
+            "    \x1b[38;5;245mx = \x1b[38;5;81m42\x1b[0m\n"
+        );
     }
 }

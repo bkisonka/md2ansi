@@ -49,10 +49,11 @@ impl MdParser {
                 ctx: None,
             },
         );
-        // проход 2: рендер + контекст маски заборов для линтера
+        // проход 2: рендер + контекст маски дословных зон (код, формулы) для линтера
         let mask = RefCell::new(Mask {
             fenced: vec![false; lines.len()],
-            unclosed: Vec::new(),
+            math: vec![false; lines.len()],
+            ..Mask::default()
         });
         let origin: Vec<i64> = (0..lines.len() as i64).collect();
         let html = parse_blocks(

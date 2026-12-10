@@ -79,6 +79,34 @@ fn editor_with(doc: &str) -> Editor {
     Editor::new(doc)
 }
 
+/// Документ, забитый формулами: инлайн в каждом абзаце (в том числе цены —
+/// не формулы), блоки `$$` обеих форм, забор ```math, цитата и пункт списка
+/// с формулами; абзац из одних непарных `$` — худший случай поиска
+/// закрывающего (без запоминания отказа он квадратичен).
+fn math_doc(target: usize) -> String {
+    let mut out = String::with_capacity(target + 4096);
+    let mut i = 0usize;
+    while out.len() < target {
+        i += 1;
+        out.push_str(&format!("## Раздел {i}\n\n"));
+        out.push_str(&format!(
+            "Параграф {i} с формулой $ax^2 + bx + c = 0$ в тексте, ещё \
+             $\\frac{{a}}{{b}} + \\sqrt{{c_{i}}}$ и ценой $100 и $200 — \
+             не формула. Немного текста для объёма, чтобы абзац был длиннее \
+             ширины превью и переносился по формулам.\n\n"
+        ));
+        out.push_str("$$\n\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n\n");
+        out.push_str(&format!("$$E_{{{i}}} = mc^2$$\n\n"));
+        out.push_str("> $$\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}$$\n\n");
+        out.push_str("- пункт с $x_i + y_i$ и $2 + 2 = 4$\n- пункт\n  $$\n  a = b\n  $$\n\n");
+        if i % 3 == 0 {
+            out.push_str("```math\nx' = f(x) + 42\n```\n\n");
+        }
+        out.push_str(&format!("{}\n\n", "$a ".repeat(20)));
+    }
+    out
+}
+
 /// Полный путь одной правки — как в event_loop после клавиши.
 fn frame_after_keypress(editor: &mut Editor, parser: &MdParser, profile: Profile) -> f64 {
     editor.insert_char('X');
@@ -108,6 +136,28 @@ struct Stages {
     lines: usize,
 }
 
+impl Stages {
+    /// Медиана по каждой ступени; находки и строки детерминированы — из
+    /// последнего прогона.
+    fn median(v: &[Stages]) -> Stages {
+        fn med(mut xs: Vec<f64>) -> f64 {
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            xs[xs.len() / 2]
+        }
+        let field = |f: fn(&Stages) -> f64| med(v.iter().map(f).collect());
+        let last = v.last().expect("RUNS ≥ 1");
+        Stages {
+            text_ms: field(|s| s.text_ms),
+            parse_ms: field(|s| s.parse_ms),
+            lint_ms: field(|s| s.lint_ms),
+            render_ms: field(|s| s.render_ms),
+            split_ms: field(|s| s.split_ms),
+            issues: last.issues,
+            lines: last.lines,
+        }
+    }
+}
+
 /// Разбивка пути по ступеням (для печати).
 fn breakdown(editor: &Editor, parser: &MdParser, profile: Profile) -> Stages {
     let t = Instant::now();
@@ -135,17 +185,17 @@ fn breakdown(editor: &Editor, parser: &MdParser, profile: Profile) -> Stages {
     }
 }
 
-/// Серия правок: медиана «нажатие → кадр» по RUNS повторам и разбивка
-/// по ступеням на нетронутом документе.
+/// Серия правок: медиана «нажатие → кадр» и медианы ступеней по RUNS
+/// повторам. Одна выборка ступеней ловит разогрев машины: в прогоне сразу
+/// после LTO-сборки parse показал 62 мс — при 36–45 мс на остальных.
 fn measure(doc: &str, parser: &MdParser, profile: Profile) -> (f64, Stages) {
     let mut frames = Vec::with_capacity(RUNS);
+    let mut stages = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
         frames.push(frame_after_keypress(&mut editor_with(doc), parser, profile));
+        stages.push(breakdown(&editor_with(doc), parser, profile));
     }
-    (
-        median(&mut frames),
-        breakdown(&editor_with(doc), parser, profile),
-    )
+    (median(&mut frames), Stages::median(&stages))
 }
 
 #[test]
@@ -160,6 +210,51 @@ fn bench_1mb_keystroke_to_frame() {
     println!(
         "документ: {:.2} МБ, {} строк исходника, превью на {} колонок",
         mb,
+        doc.lines().count(),
+        PREVIEW_WIDTH
+    );
+    let mut parse_ms = 0.0;
+    for profile in [Profile::Plain, Profile::C256] {
+        let (frame, s) = measure(&doc, &parser, profile);
+        if profile == Profile::C256 {
+            parse_ms = s.parse_ms;
+        }
+        println!(
+            "{:?}: нажатие → кадр (медиана из {}, вставка в начало): {:.1} мс",
+            profile, RUNS, frame
+        );
+        println!(
+            "    из них: буфер → текст {:.1} мс, parse {:.1} мс, lint {:.1} мс ({} находок), \
+             render {:.1} мс, нарезка строк {:.1} мс ({} строк)",
+            s.text_ms, s.parse_ms, s.lint_ms, s.issues, s.render_ms, s.split_ms, s.lines
+        );
+        assert!(
+            frame <= FRAME_BUDGET_MS,
+            "{:?}: нажатие → кадр {:.1} мс — бюджет {} мс; сначала профиль, потом оптимизация",
+            profile,
+            frame,
+            FRAME_BUDGET_MS
+        );
+    }
+    assert!(
+        parse_ms <= PARSE_BUDGET_MS,
+        "parse {:.1} мс — бюджет {} мс",
+        parse_ms,
+        PARSE_BUDGET_MS
+    );
+}
+
+/// Тот же путь на 1 МБ, забитом формулами: бюджет прежний.
+#[test]
+#[ignore]
+fn bench_math_heavy_1mb() {
+    let doc = math_doc(1_000_000);
+    let parser = MdParser::new();
+    // прогрев (страницы памяти, ветви)
+    let _ = parser.parse_with_mask(&doc);
+    println!(
+        "документ с формулами: {:.2} МБ, {} строк исходника, превью на {} колонок",
+        doc.len() as f64 / 1e6,
         doc.lines().count(),
         PREVIEW_WIDTH
     );

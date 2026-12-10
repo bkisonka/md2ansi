@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """E2E-проверка интеграции md2ansi с Midnight Commander на живой машине.
 
-Часть 1 — без mc: распознавание встроенного просмотрщика по окружению.
+Часть 1 — без mc: распознавание встроенного просмотрщика по окружению
+и вывод для него (чистый текст, в том числе формулы — дословно).
 Часть 2 — живой mc в псевдо-терминале: F3 на тестовом .md, и экран
 просмотрщика сверяется построчно с ожидаемым выводом md2ansi. Отдельный
 прогон: цвета в mc возможны только внешним пейджером (Enter → Open= … | less).
@@ -64,6 +65,15 @@ DEMO = """# Заголовок
 > Цитата
 """
 
+# формулы: инлайн (переносится только целиком), цена (не формула) и блок $$
+MATH = """Дискриминант и корни уравнения $ax^2 + bx + c = 0$ далее,
+а цена — $5 and $10, не формула.
+
+$$
+\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
+$$
+"""
+
 results = {}
 
 
@@ -114,6 +124,26 @@ def expected_text_bytes():
     p = subprocess.run([BIN, "--color=text", "-"], input=DEMO.encode(),
                        stdout=subprocess.PIPE, timeout=10)
     return p.stdout
+
+
+def math_checks():
+    """Документ с формулами в условиях просмотрщика (MC_EXT_FILENAME, трубы):
+    md2ansi не рисует формулы — он узнаёт их и выводит дословно. Ширина 40:
+    формула в 20 клеток не помещается в остаток строки и уходит вниз целиком."""
+    mc_env = dict(os.environ, MC_EXT_FILENAME="/tmp/math.md", MC_TMPDIR="/tmp/mc-e2e-tmpdir")
+    p = subprocess.run([BIN, "--width", "40", "-"], input=MATH.encode(), env=mc_env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    out = p.stdout.decode("utf-8")
+    check("mc: документ с формулами — ни одного escape",
+          p.returncode == 0 and len(p.stdout) > 0 and b"\x1b" not in p.stdout)
+    check("mc: формула $…$ перенесена на строку целиком, разметка дословна",
+          "\n$ax^2 + bx + c = 0$ " in out, repr(out))
+    check("mc: блок $$ — дословно с отступом, без разделителей",
+          "    \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}" in out and "$$\n" not in out,
+          repr(out))
+    # цена — обычный текст: переносится по своему пробелу, формула — нет
+    check("mc: цена $5 and $10 — обычный текст (переносится по словам)",
+          "а цена — $5\nand $10, не формула.\n" in out, repr(out))
 
 
 # ---------------------------------------------------------------- часть 2: живой mc
@@ -272,6 +302,7 @@ def main():
         print("нет бинарника:", BIN)
         return 1
     detection_checks()
+    math_checks()
     if MC is None:
         print("ПРОПУЩЕНО: mc не найден — живой просмотрщик не проверялся")
     else:

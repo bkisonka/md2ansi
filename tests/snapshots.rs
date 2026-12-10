@@ -27,11 +27,18 @@ fn profiles() -> [(&'static str, Profile); 5] {
     ]
 }
 
+/// Фикстуры: demo и edge — общая разметка, math — формулы (`$…$`, `$$…$$`,
+/// забор ```math): инлайн, блоки в цитате и списке, цены, экранирование.
+const FIXTURES: [&str; 3] = ["demo", "edge", "math"];
+
+fn fixture_md(name: &str) -> String {
+    std::fs::read_to_string(format!("tests/fixtures/{name}.md")).expect("фикстура читается")
+}
+
 #[test]
 fn snapshots_match() {
-    for fixture in ["demo", "edge"] {
-        let md = std::fs::read_to_string(format!("tests/fixtures/{fixture}.md"))
-            .expect("фикстура читается");
+    for fixture in FIXTURES {
+        let md = fixture_md(fixture);
         let html = md2ansi::parse_markdown(&md);
         for (name, profile) in profiles() {
             let got = render(&html, &opts_for(profile));
@@ -86,27 +93,106 @@ fn all_652_examples_render_ansi_without_panic() {
             let _ = render(&html, &opts_for(profile));
         }
     }
+    for fixture in FIXTURES {
+        let html = md2ansi::parse_markdown(&fixture_md(fixture));
+        for width in [8usize, 13, 60] {
+            for (_name, profile) in profiles() {
+                let mut opts = opts_for(profile);
+                opts.width = width;
+                let _ = render(&html, &opts);
+            }
+        }
+    }
 }
 
 /// Инвариант текстового профиля (вывод для встроенного просмотрщика mc):
-/// ни одного escape-байта — на всём spec-наборе, с переносами и без.
+/// ни одного escape-байта — на всём spec-наборе и фикстурах, с переносами и без.
 #[test]
 fn text_profile_never_emits_escapes() {
     let spec = parse_examples(include_str!("commonmark-spec.json")).expect("spec json");
-    for ex in &spec {
-        let html = md2ansi::parse_markdown(&ex.md);
+    let mut docs: Vec<(String, String)> = spec
+        .iter()
+        .map(|ex| (format!("пример {}", ex.n), ex.md.clone()))
+        .collect();
+    for fixture in FIXTURES {
+        docs.push((format!("фикстура {fixture}"), fixture_md(fixture)));
+    }
+    for (what, md) in &docs {
+        let html = md2ansi::parse_markdown(md);
         for wrap in [true, false] {
             let mut opts = opts_for(Profile::Text);
             opts.wrap = wrap;
             let out = render(&html, &opts);
             assert!(
                 !out.contains('\x1b'),
-                "escape в текстовом профиле, пример {} (wrap={wrap}): {:?}",
-                ex.n,
+                "escape в текстовом профиле, {what} (wrap={wrap}): {:?}",
                 &out[..out.len().min(120)]
             );
         }
     }
+}
+
+/// Математическая фикстура в текстовом профиле (тот же вывод, что у mc):
+/// разметка формул дословна, и перенос разрывает формулу только когда она
+/// сама шире строки. Ширина перебирается от минимума до 120 колонок.
+#[test]
+fn math_fixture_keeps_formulas_whole() {
+    use md2ansi::width::str_width;
+    let html = md2ansi::parse_markdown(&fixture_md("math"));
+    // (формула, отступ её контейнера): целой она обязана быть, пока сама
+    // не шире доступной строки — шире ширины минус отступ
+    let inline = [
+        ("$ax^2 + bx + c = 0$", 0),
+        ("$a^2 + b^2 = c^2$", 0),
+        ("$$E = mc^2$$", 0),
+        ("$\\alpha + \\beta = \\gamma$", 2),
+        ("$a + b$", 0),
+        ("$x$", 0),
+    ];
+    let blocks = [
+        "\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+        "(x + y)^2 = x^2 + 2xy + y^2",
+        "x' = f(x'') + 42",
+    ];
+    for width in 8..=120usize {
+        let opts = RenderOpts {
+            width,
+            ..opts_for(Profile::Text)
+        };
+        let out = render(&html, &opts);
+        assert!(!out.contains('\x1b'), "width {width}");
+        let lines: Vec<&str> = out.lines().collect();
+        for &(f, indent) in &inline {
+            if str_width(f) + indent <= width {
+                assert!(
+                    lines.iter().any(|l| l.contains(f)),
+                    "width {width}: формула {f:?} разорвана переносом:\n{out}"
+                );
+            }
+        }
+        // строки блока формулы — с отступом (в пункте списка он глубже),
+        // целиком и без разбора, при любой ширине
+        for b in blocks {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("    ") && l.trim_start_matches(' ') == b),
+                "width {width}: строка блока {b:?} искажена:\n{out}"
+            );
+        }
+    }
+    // цены и экранирование — обычный текст без роли формулы (без переносов,
+    // чтобы сравнивать строку целиком)
+    let out = render(
+        &html,
+        &RenderOpts {
+            wrap: false,
+            ..opts_for(Profile::Text)
+        },
+    );
+    assert!(out.contains("кофе $3 и чай $5, US$5 и CA$10."));
+    assert!(out.contains("У меня есть $5 and $10 в кармане."));
+    assert!(out.contains("Экранированный доллар: $5. Код-спан: $x$."));
 }
 
 /// Границы стилей не разрывают слово и не вставляют пробелы.

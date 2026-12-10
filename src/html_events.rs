@@ -1,7 +1,8 @@
 //! Мини-токенизатор HTML (md2ansi): парсит РОВНО то, что рождает парсер —
 //! whitelist тегов и атрибутов, значения атрибутов без сырых кавычек
 //! (экранированы как &quot;). Блоки кода <pre><code>…</code></pre> схлопываются
-//! в одно событие CodeBlock, чтобы рендер не собирал состояние вручную.
+//! в одно событие CodeBlock, чтобы рендер не собирал состояние вручную;
+//! формула <code class="language-math">…</code> — в одно событие Math.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tag {
@@ -53,6 +54,9 @@ pub enum Ev {
         lang: Option<String>,
         text: String,
     },
+    /// <code class="language-math">…</code> — формула `$…$` целиком, с
+    /// разделителями; для рендера это одно слово, которое нельзя разорвать
+    Math(String),
 }
 
 fn tag_name(s: &str) -> Option<(Tag, usize)> {
@@ -235,6 +239,18 @@ pub fn tokenize(html: &str) -> Vec<Ev> {
                 break;
             }
             let mut attrs = parse_attrs(&html[i + 1 + nlen..j]);
+            // Math: <code class="language-math">…</code> схлопывается в одно событие.
+            // Содержимое экранировано, поэтому первый же «</code>» — закрывающий
+            let math_close = if tag == Tag::Code && attrs.lang.as_deref() == Some("math") {
+                html[j + 1..].find("</code>")
+            } else {
+                None
+            };
+            if let (false, Some(close)) = (self_closing, math_close) {
+                out.push(Ev::Math(unescape(&html[j + 1..j + 1 + close])));
+                i = j + 1 + close + "</code>".len();
+                continue;
+            }
             if tag == Tag::Li && b.get(j + 1) == Some(&b'\n') {
                 attrs.block_start = true;
             }
@@ -297,6 +313,7 @@ mod tests {
                 Ev::End(t) => format!("E({t:?})"),
                 Ev::Text(s) => format!("T({s})"),
                 Ev::CodeBlock { lang, text } => format!("C({lang:?},{text:?})"),
+                Ev::Math(s) => format!("M({s})"),
             })
             .collect()
     }
@@ -333,6 +350,25 @@ mod tests {
         assert_eq!(
             tags("<pre><code>plain\n</code></pre>"),
             vec!["C(None,\"plain\\n\")"]
+        );
+    }
+
+    #[test]
+    fn math_events() {
+        // инлайн-формула — одно событие, содержимое расэкранировано и дословно
+        assert_eq!(
+            tags("a<code class=\"language-math\">$a &lt; b$</code>b"),
+            vec!["T(a)", "M($a < b$)", "T(b)"]
+        );
+        // блок формулы — тот же код-блок с языком math, что и забор ```math
+        assert_eq!(
+            tags("<pre><code class=\"language-math\">x\n</code></pre>"),
+            vec!["C(Some(\"math\"),\"x\\n\")"]
+        );
+        // код-спан с другим языком (парсер такой не порождает) остаётся тегом
+        assert_eq!(
+            tags("<code class=\"language-x\">y</code>"),
+            vec!["S(Code)", "T(y)", "E(Code)"]
         );
     }
 
