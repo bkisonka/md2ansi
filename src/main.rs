@@ -32,6 +32,8 @@ md2ansi — Markdown → ANSI для терминала (порт парсера
     --osc8           гиперссылки OSC 8 (иначе адрес — подсказкой)
     --html           выдать HTML парсера вместо ANSI (отладка)
     --lint           отчёт о проблемах разметки; exit 1 при ошибках
+    --fix            исправленная разметка вместо ANSI (stdout)
+    --write          с --fix: записать исправления в файлы (не для stdin)
     -h, --help       эта справка
     -V, --version    версия
 
@@ -57,6 +59,8 @@ struct Args {
     osc8: bool,
     html: bool,
     lint: bool,
+    fix: bool,
+    write: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -68,6 +72,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         osc8: false,
         html: false,
         lint: false,
+        fix: false,
+        write: false,
     };
     // разворачиваем форму «--флаг=значение» в два элемента
     let mut flat: Vec<String> = Vec::new();
@@ -116,6 +122,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--osc8" => out.osc8 = true,
             "--html" => out.html = true,
             "--lint" => out.lint = true,
+            "--fix" => out.fix = true,
+            "--write" => out.write = true,
             "-" => out.files.push("-".to_string()),
             _ if a.starts_with("--") => return Err(format!("неизвестный флаг «{a}» (см. --help)")),
             _ => out.files.push(a.to_string()),
@@ -147,6 +155,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if parsed.write && !parsed.fix {
+        eprintln!("md2ansi: --write имеет смысл только вместе с --fix");
+        std::process::exit(1);
+    }
+    if parsed.fix && (parsed.lint || parsed.html) {
+        eprintln!("md2ansi: --fix несовместим с --lint/--html");
+        std::process::exit(1);
+    }
     let code = run(&parsed);
     std::process::exit(code);
 }
@@ -205,6 +221,30 @@ fn run(args: &Args) -> i32 {
         return if had_error { 1 } else { 0 };
     }
 
+    if args.fix {
+        let mut buf = String::new();
+        for (name, src) in &sources {
+            let fixed = md2ansi::lint::fix(src);
+            if args.write {
+                if *name == "-" {
+                    eprintln!("md2ansi: --write нельзя применить к stdin (вывод в stdout)");
+                    return 1;
+                }
+                if let Err(e) = std::fs::write(name, &fixed) {
+                    eprintln!("md2ansi: {name}: {e}");
+                    return 1;
+                }
+            } else {
+                buf.push_str(&fixed);
+            }
+        }
+        if !args.write {
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(buf.as_bytes());
+        }
+        return 0;
+    }
+
     // ширина: --width > COLUMNS > 80
     let width = args.width.unwrap_or_else(|| {
         std::env::var("COLUMNS")
@@ -217,11 +257,15 @@ fn run(args: &Args) -> i32 {
         .color
         .unwrap_or(ColorMode::Auto)
         .detect(std::io::stdout().is_terminal());
+    // OSC 8: --osc8 перекрывает; иначе — tty + известный терминал
+    let osc8 = args.osc8
+        || (std::io::stdout().is_terminal()
+            && md2ansi::ansi::osc8_supported(&|k| std::env::var(k).ok()));
     let opts = RenderOpts {
         profile,
         width,
         wrap: !args.no_wrap,
-        osc8: args.osc8,
+        osc8,
     };
 
     let mut out = String::new();

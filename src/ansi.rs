@@ -132,6 +132,37 @@ pub fn sgr_open(style: &Style, profile: Profile) -> String {
     }
 }
 
+/// OSC 8-гиперссылки: эвристика по окружению (известные терминалы с
+/// поддержкой гиперссылок). `--osc8` перекрывает; при пайпе авто-режим
+/// остаётся выключенным — перенаправленный вывод не засоряется.
+/// Чистая функция принимает доступ к окружению — тестируется без мутации env.
+pub fn osc8_supported(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let e = |k: &str| env(k).unwrap_or_default();
+    if !e("KITTY_WINDOW_ID").is_empty() || !e("KITTY_PID").is_empty() {
+        return true;
+    }
+    if !e("WEZTERM_EXECUTABLE").is_empty() || !e("GHOSTTY_RESOURCES_DIR").is_empty() {
+        return true;
+    }
+    if !e("ITERM_PROFILE").is_empty() {
+        return true; // iTerm2 3.12+
+    }
+    if let Ok(v) = e("VTE_VERSION").parse::<u32>() {
+        if v >= 5800 {
+            return true; // GNOME Terminal и семейство VTE 0.58+
+        }
+    }
+    let term = e("TERM");
+    for t in ["kitty", "wezterm", "ghostty", "contour", "foot"] {
+        if term.contains(t) {
+            return true;
+        }
+    }
+    false
+    // сознательно не заявляем: alacritty (гиперссылок нет), tmux (пропускание
+    // OSC 8 зависит от настроек), SSH-сессии без признаков конкретного терминала
+}
+
 /// OSC 8: обёртка гиперссылки. URL вставляется как есть (символы вне
 /// допустимых уже процент-кодированы парсером).
 pub fn osc8_open(href: &str) -> String {
@@ -210,5 +241,42 @@ impl Style {
     pub fn with_dim(mut self) -> Self {
         self.dim = true;
         self
+    }
+}
+
+#[cfg(test)]
+mod osc8_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn fake(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn known_terminals() {
+        assert!(osc8_supported(&fake(&[("KITTY_WINDOW_ID", "1")])));
+        assert!(osc8_supported(&fake(&[(
+            "WEZTERM_EXECUTABLE",
+            "/x/wezterm"
+        )])));
+        assert!(osc8_supported(&fake(&[("GHOSTTY_RESOURCES_DIR", "/x")])));
+        assert!(osc8_supported(&fake(&[("ITERM_PROFILE", "Default")])));
+        assert!(osc8_supported(&fake(&[("VTE_VERSION", "6003")])));
+        assert!(osc8_supported(&fake(&[("TERM", "xterm-kitty")])));
+    }
+
+    #[test]
+    fn unknown_or_old() {
+        assert!(!osc8_supported(&fake(&[])));
+        assert!(!osc8_supported(&fake(&[("TERM", "xterm-256color")])));
+        // alacritty гиперссылок не поддерживает — сознательно мимо
+        assert!(!osc8_supported(&fake(&[("ALACRITTY_LOG", "x")])));
+        // VTE старее 0.58
+        assert!(!osc8_supported(&fake(&[("VTE_VERSION", "5602")])));
     }
 }

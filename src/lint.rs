@@ -364,3 +364,242 @@ mod tests {
         );
     }
 }
+
+/* ===== Автофикс — верный порт _applyFixes (md-editor.js:1526–1571) ===== */
+
+/// `^\s*(`{3,}|~{3,})` на строке после снятия префиксов цитат.
+fn fence_marker_ahead(bare: &str) -> bool {
+    let b = bare.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = bare[i..].chars().next().unwrap();
+        if is_js_ws(c) {
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    match b.get(i) {
+        Some(&c @ (b'`' | b'~')) => {
+            let mut n = 0;
+            while b.get(i + n) == Some(&c) {
+                n += 1;
+            }
+            n >= 3
+        }
+        _ => false,
+    }
+}
+
+/// `^(\s*(?:> ?)*)(`{3,}|~{3,})` — (префикс контейнера, маркер забора).
+fn fence_open_prefix(l: &str) -> Option<(String, String)> {
+    let b = l.as_bytes();
+    let mut i = 0;
+    loop {
+        // \s*
+        while i < b.len() {
+            let c = l[i..].chars().next().unwrap();
+            if is_js_ws(c) {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        // (> ?)*
+        if b.get(i) == Some(&b'>') {
+            i += 1;
+            if b.get(i) == Some(&b' ') {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    match b.get(i) {
+        Some(&c @ (b'`' | b'~')) => {
+            let start = i;
+            while b.get(i) == Some(&c) {
+                i += 1;
+            }
+            if i - start >= 3 {
+                Some((l[..start].to_string(), l[start..i].to_string()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Вставка пробела после всей серии решёток: `^ {0,3}(#{1,6})(?=[^ \t#])` → `$1 `.
+fn insert_space_after_hashes(l: &str) -> String {
+    let b = l.as_bytes();
+    let mut j = 0;
+    while j < 3 && b.get(j) == Some(&b' ') {
+        j += 1;
+    }
+    let mut n = j;
+    while n < 6 && b.get(n) == Some(&b'#') {
+        n += 1;
+    }
+    if n == j || (n >= 6 && b.get(n) == Some(&b'#')) {
+        // серии решёток не было (или больше шести — не заголовок)
+        return l.to_string();
+    }
+    if matches!(b.get(n), Some(&c) if c != b' ' && c != b'\t' && c != b'#') {
+        let mut out = String::with_capacity(l.len() + 1);
+        out.push_str(&l[..n]);
+        out.push(' ');
+        out.push_str(&l[n..]);
+        out
+    } else {
+        l.to_string()
+    }
+}
+
+#[allow(clippy::needless_range_loop)] // индексная запись в lines — как в JS-порте
+/// Автоисправление разметки: пробел после решёток, добор кавычки,
+/// нормализация хвостовых пробелов (ровно два = жёсткий перенос),
+/// закрыватель незакрытого забора с его префиксом.
+pub fn fix(text: &str) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let mut fixes = 0usize;
+    let mut in_fence = false;
+    // закрыватель повторяет префикс открывателя: отступ и маркеры цитат
+    // определяют контейнер, тот же символ и длина закрывают именно его
+    let mut fence_closer = String::from("```");
+    for idx in 0..lines.len() {
+        let l0 = lines[idx].clone();
+        // как и в линтере: забор внутри цитаты ("> ```") — тоже граница блока
+        if fence_marker_ahead(strip_quote_prefixes(&l0)) {
+            if !in_fence {
+                if let Some((pfx, mark)) = fence_open_prefix(&l0) {
+                    fence_closer = pfx + &mark;
+                }
+            }
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut l = l0.clone();
+        let mut changed = false;
+        // пробел вставляется после всей серии решёток — уровень сохраняется
+        if no_space_after_hash(&l) {
+            l = insert_space_after_hashes(&l);
+            changed = true;
+        }
+        // в отличие от линтера — считаются ВСЕ кавычки строки (как в JS)
+        if l.matches('`').count() % 2 == 1 {
+            l.push('`');
+            changed = true;
+        }
+        let trailing = l.len() - l.trim_end_matches([' ', '\t']).len();
+        if trailing > 0 {
+            let head = &l[..l.len() - trailing];
+            let tail = &l[l.len() - trailing..];
+            // два пробела в конце — жёсткий перенос по CommonMark: ровно два
+            l = if tail.contains("  ") {
+                format!("{head}  ")
+            } else {
+                head.to_string()
+            };
+            changed = true;
+        }
+        if changed {
+            lines[idx] = l;
+            fixes += 1;
+        }
+    }
+    if in_fence {
+        // завершающий \n даёт пустой последний элемент — закрыватель ставим
+        // сразу после содержимого, сохраняя исходный хвостовой перевод строки
+        let mut trailing_nl = false;
+        if lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+            trailing_nl = true;
+        }
+        lines.push(fence_closer);
+        if trailing_nl {
+            lines.push(String::new());
+        }
+        fixes += 1;
+    }
+    let _ = fixes;
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod fix_tests {
+    use super::*;
+
+    #[test]
+    fn heading_space() {
+        assert_eq!(fix("#нет"), "# нет");
+        assert_eq!(fix("###нет"), "### нет");
+        assert_eq!(fix("######нет"), "###### нет");
+        assert_eq!(fix("## ок"), "## ок", "с пробелом не трогается");
+        assert_eq!(
+            fix("#######нет"),
+            "#######нет",
+            "семь решёток — не заголовок"
+        );
+        assert_eq!(fix("#"), "#");
+        assert_eq!(fix("x #нет"), "x #нет", "не в начале строки");
+    }
+
+    #[test]
+    fn backtick_completion() {
+        assert_eq!(fix("`код"), "`код`");
+        assert_eq!(fix("`код`"), "`код`", "парные не трогаются");
+        assert_eq!(
+            fix("a`b`c`"),
+            "a`b`c``",
+            "три кавычки → нечёт → дописывается одна"
+        );
+        // внутри забора кавычки не считаются
+        assert_eq!(fix("```\n`код\n```"), "```\n`код\n```");
+    }
+
+    #[test]
+    fn trailing_whitespace() {
+        assert_eq!(fix("три   "), "три  ", "2+ пробела → ровно два (перенос)");
+        assert_eq!(fix("два  "), "два  ", "уже ровно два — не трогается");
+        assert_eq!(fix("один "), "один", "один пробел — убрать");
+        assert_eq!(fix("таб\t"), "таб", "таб — убрать");
+        assert_eq!(fix("пр \t "), "пр", "нет двух подряд пробелов — убрать");
+    }
+
+    #[test]
+    fn unclosed_fence() {
+        assert_eq!(fix("```js\nкод"), "```js\nкод\n```");
+        assert_eq!(
+            fix("~~~\nx"),
+            "~~~\nx\n~~~",
+            "символ закрывателя — как у открывателя"
+        );
+        // префикс цитаты повторяется
+        assert_eq!(fix("> ```\n> x"), "> ```\n> x\n> ```");
+        // длина закрывателя — не меньше открывающей
+        assert_eq!(fix("````\nx"), "````\nx\n````");
+        // хвостовой \n сохраняется
+        assert_eq!(fix("```\nx\n"), "```\nx\n```\n");
+        // содержимое внутри не чинится
+        assert_eq!(fix("```\n#нет  x\n"), "```\n#нет  x\n```\n");
+    }
+
+    #[test]
+    fn fence_inside_quote_is_boundary() {
+        // «> ```» открывает забор цитаты: строки до закрывателя не чинятся
+        assert_eq!(
+            fix("> текст\n> ```\n> #нет\n> ```\nконец  "),
+            "> текст\n> ```\n> #нет\n> ```\nконец  "
+        );
+    }
+
+    #[test]
+    fn multiple_fixes_one_line() {
+        assert_eq!(fix("#нет `x"), "# нет `x`");
+    }
+}
