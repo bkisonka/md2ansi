@@ -8,10 +8,11 @@
  * Нужен соседний клон mdreader (JS-референс парсера) — путь берётся из
  * MDREADER_DIR либо ../mdreader относительно этого репозитория.
  *
- * Запуск из корня этого репозитория (рядом лежит ../mdreader):
+ * Запуск из корня этого репозитория (рядом лежит ../mdreader);
+ * jsdom берётся из node_modules mdreader:
  *   cargo build
  *   ./target/debug/md2ansi --html ФАЙЛ > /tmp/rust.html
- *   node dev/js-equivalence.js ФАЙЛ /tmp/js.html
+ *   NODE_PATH=../mdreader/node_modules node dev/js-equivalence.js ФАЙЛ /tmp/js.html
  *   diff /tmp/rust.html /tmp/js.html
  */
 const fs = require('fs');
