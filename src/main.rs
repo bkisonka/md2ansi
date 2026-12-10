@@ -264,7 +264,7 @@ fn run(args: &Args) -> i32 {
         let mut buf = String::new();
         for (name, src) in &sources {
             let (_, mask) = parser.parse_with_mask(src);
-            let issues = lint(src, &mask, parser.tabs());
+            let issues = lint(src, &mask);
             if sources.len() > 1 && !issues.is_empty() {
                 buf.push_str(&format!("{name}:\n"));
             }

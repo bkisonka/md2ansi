@@ -85,7 +85,7 @@ fn frame_after_keypress(editor: &mut Editor, parser: &MdParser, profile: Profile
     let t = Instant::now();
     let text = editor.text();
     let (html, mask) = parser.parse_with_mask(&text);
-    let issues = lint(&text, &mask, parser.tabs()).len();
+    let issues = lint(&text, &mask).len();
     let ansi = render(&html, &opts(profile));
     let preview: Vec<String> = ansi.lines().map(str::to_string).collect();
     black_box((preview, issues, ansi));
@@ -117,7 +117,7 @@ fn breakdown(editor: &Editor, parser: &MdParser, profile: Profile) -> Stages {
     let (html, mask) = parser.parse_with_mask(&text);
     let parse_ms = ms(t.elapsed());
     let t = Instant::now();
-    let issues = lint(&text, &mask, parser.tabs()).len();
+    let issues = lint(&text, &mask).len();
     let lint_ms = ms(t.elapsed());
     let t = Instant::now();
     let ansi = render(&html, &opts(profile));

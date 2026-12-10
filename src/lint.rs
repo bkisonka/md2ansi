@@ -1,13 +1,17 @@
 //! Линтер разметки — верный порт md-editor.js:1064–1125.
 //!
-//! Проверки подавляются на строках внутри заборов кода (маска от парсера;
-//! при несовпадении длины — линейный скан как в JS). Здесь же автофикс для
-//! --fix (`fix`, в конце файла): пробел после решёток, закрывающая кавычка,
-//! хвостовые пробелы, закрыватель незакрытого забора.
+//! Проверки подавляются на строках внутри заборов кода. Какие строки внутри —
+//! знает только парсер, поэтому маска берётся у него
+//! (`MdParser::parse_with_mask` этого же текста), а строки делятся тем же
+//! правилом концов строк (`util::normalize_eol`). Запасного линейного скана
+//! нет: он расходился с парсером и выдавал ложные срабатывания, а обучать его —
+//! плодить второй парсер.
+//!
+//! Здесь же автофикс для --fix (`fix`, в конце файла): пробел после решёток,
+//! закрывающая кавычка, хвостовые пробелы, закрыватель незакрытого забора.
 
-use crate::blocks::{fence_at, is_table_sep, split_cells, Mask};
-use crate::tabs::Tabs;
-use crate::util::{is_js_ws, js_trim, safe_href};
+use crate::blocks::{is_table_sep, split_cells, Mask};
+use crate::util::{is_js_ws, js_trim, normalize_eol, safe_href};
 
 #[derive(Debug, Clone)]
 pub struct LintIssue {
@@ -44,75 +48,18 @@ fn strip_quote_prefixes(l: &str) -> &str {
     }
 }
 
-/// Линейный скан заборов (fallback, если маска парсера не подошла).
-/// Не знает про блоки кода с отступом: забор с отступом 4+ парсер считает
-/// кодом, скан — обычной строкой (закреплено в `linear_scan_matches_mask`).
-/// `closes_fence` тут не нужен: закрыватель проверяет `fence_candidate`.
-fn linear_fence_scan(lines: &[&str], tabs: &Tabs) -> (Vec<bool>, bool) {
-    let mut fenced = vec![false; lines.len()];
-    let mut in_fence: Option<crate::blocks::Fence> = None;
-    for (idx, l) in lines.iter().enumerate() {
-        let bare = strip_quote_prefixes(l);
-        if let Some(f) = &in_fence {
-            fenced[idx] = true;
-            // закрыватель: /^ {0,3}(`{3,}|~{3,})[ \t]*$/
-            if let Some(cl) = fence_candidate(bare) {
-                if cl.0 == f.ch && cl.1 >= f.len {
-                    in_fence = None;
-                }
-            }
-            continue;
-        }
-        if let Some(f) = fence_at(&tabs.expand(bare)) {
-            in_fence = Some(f);
-            fenced[idx] = true;
-        }
-    }
-    (fenced, in_fence.is_some())
-}
-
-/// (символ, длина) закрывающего забора либо None.
-fn fence_candidate(line: &str) -> Option<(u8, usize)> {
-    let b = line.as_bytes();
-    let mut j = 0;
-    while j < 3 && b.get(j) == Some(&b' ') {
-        j += 1;
-    }
-    let c = match b.get(j) {
-        Some(&c @ (b'`' | b'~')) => c,
-        _ => return None,
-    };
-    let mut n = 0;
-    while b.get(j + n) == Some(&c) {
-        n += 1;
-    }
-    if n < 3 {
-        return None;
-    }
-    let mut k = j + n;
-    while matches!(b.get(k), Some(b' ' | b'\t')) {
-        k += 1;
-    }
-    if k == b.len() {
-        Some((c, n))
-    } else {
-        None
-    }
-}
-
-pub fn lint(text: &str, mask: &Mask, tabs: &Tabs) -> Vec<LintIssue> {
-    let lines: Vec<&str> = text.split('\n').collect();
+/// `mask` — от `MdParser::parse_with_mask` этого же текста.
+pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
+    // строки — те же, что разбирал парсер (CRLF и одинокий CR — концы строк):
+    // иначе номера строк уедут от маски заборов
+    let normalized = normalize_eol(text);
+    let lines: Vec<&str> = normalized.split('\n').collect();
     let mut issues = Vec::new();
-    // какие строки — внутри забора кода: из парсера, при его отсутствии — скан
-    let (fenced, unclosed_fence) = if mask.fenced.len() == lines.len() {
-        (mask.fenced.clone(), !mask.unclosed.is_empty())
-    } else {
-        linear_fence_scan(&lines, tabs)
-    };
+    let unclosed_fence = !mask.unclosed.is_empty();
 
     for (idx, l) in lines.iter().enumerate() {
         let ln = idx + 1;
-        if fenced[idx] {
+        if mask.fenced.get(idx) == Some(&true) {
             continue;
         }
         // хвостовые пробелы: не пустые и не ровно два пробела
@@ -175,7 +122,7 @@ pub fn lint(text: &str, mask: &Mask, tabs: &Tabs) -> Vec<LintIssue> {
     // детект таблицы как в парсере: заголовок содержит «|», разделитель той же длины
     let mut i = 0;
     while i < lines.len() {
-        if fenced[i] {
+        if mask.fenced.get(i) == Some(&true) {
             i += 1;
             continue;
         }
@@ -296,7 +243,7 @@ mod tests {
     fn issues(text: &str) -> Vec<LintIssue> {
         let p = MdParser::new();
         let (_, mask) = p.parse_with_mask(text);
-        lint(text, &mask, p.tabs())
+        lint(text, &mask)
     }
 
     #[test]
@@ -343,33 +290,23 @@ mod tests {
     }
 
     #[test]
-    fn linear_scan_matches_mask() {
-        // пустая маска (другая длина) включает линейный скан заборов —
-        // на обычных текстах он даёт те же результаты, что и маска парсера
-        let p = MdParser::new();
-        for text in [
-            "```js\n  #нет   \n```\n#нет\n",
-            "> ```\n> #нет\n> ```\n#нет\n",
-            "```\nнезакрыт\n",
-            "~~~\n#нет\n~~~\n#нет\n",
-            "```js\n#нет\n```\nтекст  ",
-            "#нет\n",
-        ] {
-            let (_, mask) = p.parse_with_mask(text);
-            let via_mask = lint(text, &mask, p.tabs());
-            let via_scan = lint(text, &Mask::default(), p.tabs());
-            assert_eq!(format!("{via_mask:?}"), format!("{via_scan:?}"), "{text:?}");
-        }
-        // известное расхождение: забор с отступом 4+ для парсера — блок кода
-        // (строки не проверяются), для скана — обычный текст, и обе линии
-        // забора получают ложное «нечётное число кавычек». На практике fallback
-        // не срабатывает: маска всегда от парсера того же текста.
-        let text = "    ```\n    #нет\n    ```\n";
-        let (_, mask) = p.parse_with_mask(text);
-        assert!(lint(text, &mask, p.tabs()).is_empty());
-        let scan = lint(text, &Mask::default(), p.tabs());
-        let lines: Vec<usize> = scan.iter().map(|i| i.line).collect();
-        assert_eq!(lines, vec![1, 3]);
+    fn fence_with_indent_is_code() {
+        // отступ 4+ — блок кода по спеке: проверки внутри не идут
+        let is = issues("    ```\n    #нет\n    ```\n");
+        assert!(is.is_empty(), "{is:?}");
+    }
+
+    #[test]
+    fn lone_cr_is_a_line_ending() {
+        // концы строк — как у парсера (спека): одинокий CR делит текст на
+        // строки, маска заборов совпадает с нумерацией строк отчёта
+        assert!(
+            issues("```\rкод `\r```\r").is_empty(),
+            "код внутри забора не проверяется"
+        );
+        let is = issues("#нет\r\rтекст   \r");
+        let lines: Vec<usize> = is.iter().map(|i| i.line).collect();
+        assert_eq!(lines, vec![1, 3], "номера строк — по разбиению парсера");
     }
 
     #[test]
@@ -489,12 +426,29 @@ fn insert_space_after_hashes(l: &str) -> String {
     }
 }
 
+/// Строки текста вместе с его концом строк: CRLF, LF или (если LF нет
+/// вовсе) одинокий CR. В смешанном тексте одинокий CR остаётся внутри строки —
+/// автофикс не должен переписывать концовки.
+fn split_by_eol(text: &str) -> (&'static str, Vec<&str>) {
+    if text.contains("\r\n") {
+        ("\r\n", text.split("\r\n").collect())
+    } else if text.contains('\n') || !text.contains('\r') {
+        ("\n", text.split('\n').collect())
+    } else {
+        ("\r", text.split('\r').collect())
+    }
+}
+
 #[allow(clippy::needless_range_loop)] // индексная запись в lines — как в JS-порте
 /// Автоисправление разметки: пробел после решёток, добор кавычки,
 /// нормализация хвостовых пробелов (ровно два = жёсткий перенос),
 /// закрыватель незакрытого забора с его префиксом.
 pub fn fix(text: &str) -> String {
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    // правки вносятся в содержимое строки, концовки записываются те же:
+    // с split('\n') строка CRLF кончалась на \r, и добираемая кавычка
+    // вставала после него, ломая конец строки, а хвостовые пробелы не чинились
+    let (eol, lines) = split_by_eol(text);
+    let mut lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
     let mut in_fence = false;
     // закрыватель повторяет префикс открывателя: отступ и маркеры цитат
     // определяют контейнер, тот же символ и длина закрывают именно его
@@ -555,7 +509,7 @@ pub fn fix(text: &str) -> String {
             lines.push(String::new());
         }
     }
-    lines.join("\n")
+    lines.join(eol)
 }
 
 #[cfg(test)]
@@ -629,5 +583,27 @@ mod fix_tests {
     #[test]
     fn multiple_fixes_one_line() {
         assert_eq!(fix("#нет `x"), "# нет `x`");
+    }
+
+    #[test]
+    fn crlf_is_preserved() {
+        // правки — в содержимом строки, CRLF остаётся на месте: раньше
+        // добираемая кавычка вставала ПОСЛЕ \r и ломала конец строки
+        assert_eq!(
+            fix("#нет\r\nтекст   \r\n`код\r\n"),
+            "# нет\r\nтекст  \r\n`код`\r\n"
+        );
+        // закрыватель незакрытого забора получает ту же концовку
+        assert_eq!(fix("```\r\nкод\r\n"), "```\r\nкод\r\n```\r\n");
+        // без правок текст не меняется
+        assert_eq!(
+            fix("# заголовок\r\n\r\nтекст\r\n"),
+            "# заголовок\r\n\r\nтекст\r\n"
+        );
+    }
+
+    #[test]
+    fn lone_cr_is_preserved() {
+        assert_eq!(fix("#нет\rтекст   \r"), "# нет\rтекст  \r");
     }
 }

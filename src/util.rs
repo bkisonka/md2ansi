@@ -3,7 +3,20 @@
 //! воспроизводит поведение соответствующей функции md-editor.js, включая
 //! юникодные детали JS (набор \s, trim, UTF-16-единицы при фланкинге).
 
+use std::borrow::Cow;
+
 use crate::entities::{decode_entities, decode_entity};
+
+/// Концы строк — как у парсера: CRLF и одинокий CR — это перевод строки
+/// (спека CommonMark). Линтер делит текст на строки тем же правилом, иначе
+/// его нумерация уедет от маски заборов. Без CR текст не копируется.
+pub fn normalize_eol(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    }
+}
 
 /// esc (md-editor.js:42): экранирует ровно четыре символа.
 pub fn esc(s: &str) -> String {
@@ -307,5 +320,12 @@ mod tests {
             "слэш экранирует «&» буквально, хвост — как есть"
         );
         assert_eq!(unescape_string("\\&"), "&");
+    }
+
+    #[test]
+    fn normalize_eol_lines() {
+        assert_eq!(normalize_eol("a\r\nb\r\rc\rd"), "a\nb\n\nc\nd");
+        // без CR текст не копируется
+        assert!(matches!(normalize_eol("a\nb"), Cow::Borrowed("a\nb")));
     }
 }

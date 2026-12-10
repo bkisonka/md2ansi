@@ -499,7 +499,7 @@ fn pane_h(t: &Tui) -> usize {
 fn refresh_preview(t: &mut Tui) {
     let text = t.editor.text();
     let (html, mask) = t.parser.parse_with_mask(&text);
-    t.lint_count = lint(&text, &mask, t.parser.tabs()).len();
+    t.lint_count = lint(&text, &mask).len();
     // просмотр рендерится на всю ширину терминала
     let pane_w = if t.mode == Mode::View {
         t.cols

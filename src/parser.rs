@@ -6,6 +6,7 @@ use std::cell::RefCell;
 
 use crate::blocks::{parse_blocks, BlockCtx, BlockOpts, Mask, Refs};
 use crate::tabs::Tabs;
+use crate::util::normalize_eol;
 
 pub struct MdParser {
     tabs: Tabs,
@@ -22,11 +23,6 @@ impl MdParser {
         Self { tabs: Tabs::new() }
     }
 
-    /// Кэш раскрытия табов (нужен линтеру для fallback-скана заборов).
-    pub fn tabs(&self) -> &Tabs {
-        &self.tabs
-    }
-
     /// Только HTML (маска не нужна).
     pub fn parse(&self, text: &str) -> String {
         self.parse_with_mask(text).0
@@ -36,10 +32,7 @@ impl MdParser {
     pub fn parse_with_mask(&self, text: &str) -> (String, Mask) {
         // NUL заменяется на U+FFFD (правило безопасности спеки);
         // \r\n и lone \r — к \n
-        let normalized = text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\0', "\u{FFFD}");
+        let normalized = normalize_eol(text).replace('\0', "\u{FFFD}");
         let lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
         // кэш табов живёт один вызов parse (в JS — new Map на вызов)
         self.tabs.reset();
