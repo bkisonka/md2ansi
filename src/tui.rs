@@ -6,10 +6,11 @@
 
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::ansi::{ColorMode, Profile, RESET};
+use crate::ansi::{sgr_open, ColorMode, Profile, Style, RESET};
 use crate::editor::Editor;
+use crate::filetree::{Activate, FileTree};
 use crate::input::{decode, read_more, Key};
 use crate::lint::lint;
 use crate::parser::MdParser;
@@ -45,6 +46,10 @@ struct Tui {
     cols: usize,
     status: String,
     profile: Profile,
+    /// открытый файловый диалог (Ctrl+O)
+    dialog: Option<FileTree>,
+    /// Enter в диалоге при грязном буфере: второй Enter открывает без сохранения
+    open_pending: bool,
 }
 
 const DIVIDER: &str = "│";
@@ -85,9 +90,14 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
         cols,
         status: String::new(),
         profile,
+        dialog: None,
+        open_pending: false,
     };
     t.refresh_preview();
-    t.set_status("Ctrl+S — сохранить, Ctrl+Q — выход", false);
+    t.set_status(
+        "Ctrl+S — сохранить · Ctrl+O — открыть · Ctrl+Q — выход",
+        false,
+    );
     event_loop(&mut t, &guard.0)
 }
 
@@ -108,6 +118,7 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             continue;
         }
         let mut edited = false;
+        let mut force_draw = false;
         while let Some((key, eaten)) = decode(&inbuf) {
             inbuf.drain(..eaten);
             if trace() {
@@ -115,6 +126,11 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             }
             let was_pending = t.quit_pending;
             t.quit_pending = false;
+            if t.dialog.is_some() {
+                dialog_key(t, key);
+                force_draw = true;
+                continue;
+            }
             match key {
                 Key::Char(c) => {
                     t.editor.insert_char(c);
@@ -172,16 +188,104 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
                     t.cols = cols;
                     t.refresh_preview();
                 }
+                Key::Ctrl('o') => {
+                    // корень дерева — каталог открытого файла
+                    let dir = t
+                        .path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    match FileTree::build(&dir) {
+                        Ok(mut tree) => {
+                            // фильтр сразу по расширению markdown
+                            tree.set_filter(".md");
+                            t.dialog = Some(tree);
+                            t.open_pending = false;
+                            force_draw = true;
+                        }
+                        Err(e) => t.set_status(&format!("диалог: {e}"), true),
+                    }
+                }
                 _ => {}
             }
         }
         if edited {
             t.dirty = true;
             t.refresh_preview();
+            t.open_pending = false;
         }
-        clamp_scrolls(t);
-        draw(t)?;
+        if edited || force_draw {
+            clamp_scrolls(t);
+            draw(t)?;
+        }
     }
+}
+
+/// Клавиши файлового диалога.
+fn dialog_key(t: &mut Tui, key: Key) {
+    let was_pending = t.open_pending;
+    t.open_pending = false;
+    let Some(dialog) = t.dialog.as_mut() else {
+        return;
+    };
+    match key {
+        Key::Ctrl('o') | Key::Ctrl('q') => {
+            t.dialog = None;
+            t.set_status(
+                "Ctrl+S — сохранить · Ctrl+O — открыть · Ctrl+Q — выход",
+                false,
+            );
+        }
+        Key::Up => dialog.move_up(),
+        Key::Down => dialog.move_down(),
+        Key::Home => dialog.move_home(),
+        Key::End => dialog.move_end(),
+        Key::Right => dialog.expand(),
+        Key::Left => dialog.collapse(),
+        Key::Char(c) => dialog.filter_push(c),
+        Key::Backspace => dialog.filter_pop(),
+        Key::Enter => match dialog.activate() {
+            Activate::File(path) => {
+                if t.dirty && !was_pending {
+                    t.open_pending = true;
+                    t.set_status(
+                        "есть несохранённые изменения — Enter ещё раз откроет без сохранения",
+                        true,
+                    );
+                    return;
+                }
+                match load_file(t, &path) {
+                    Ok(()) => {
+                        t.dialog = None;
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        t.set_status(&format!("открыто: {name}"), false);
+                    }
+                    Err(e) => t.set_status(&e, true),
+                }
+            }
+            other => {
+                let _ = other;
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Загрузить файл в буфер (из диалога).
+fn load_file(t: &mut Tui, path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    t.editor = Editor::new(&text);
+    t.path = Some(path.to_path_buf());
+    t.dirty = false;
+    t.open_pending = false;
+    t.ed_top = 0;
+    t.pv_top = 0;
+    t.x_off = 0;
+    t.refresh_preview();
+    Ok(())
 }
 
 fn save(t: &mut Tui) -> Result<(), String> {
@@ -290,6 +394,113 @@ fn digits(mut n: usize) -> usize {
 }
 
 /// Видимая ширина ANSI-строки (SGR-последовательности вырезаются).
+/// Левый верхний угол диалога.
+fn dialog_origin(t: &Tui) -> (usize, usize) {
+    let w = dialog_w(t);
+    let h = dialog_h(t);
+    (
+        t.rows.saturating_sub(h) / 2 + 1,
+        t.cols.saturating_sub(w) / 2 + 1,
+    )
+}
+
+fn dialog_w(t: &Tui) -> usize {
+    (t.cols * 3 / 4).max(30).min(t.cols.saturating_sub(2))
+}
+
+fn dialog_h(t: &Tui) -> usize {
+    (t.rows * 3 / 4).max(8).min(t.rows.saturating_sub(2))
+}
+
+/// Оверлей файлового дерева поверх основного кадра.
+fn draw_dialog(t: &mut Tui, frame: &mut String) {
+    let w = dialog_w(t);
+    let h = dialog_h(t);
+    let (top, left) = dialog_origin(t);
+    let dim = sgr_open(&Style::default().with_dim(), t.profile);
+    let sel = "\x1b[7m";
+    let Some(dialog) = t.dialog.as_ref() else {
+        return;
+    };
+
+    // верхняя рамка с заголовком
+    frame.push_str(&format!("\x1b[{};{}H{}", top, left, dim));
+    frame.push_str(&format!("┌{}┐", "─".repeat(w.saturating_sub(2))));
+    frame.push_str(RESET);
+    frame.push_str(&format!("\x1b[{};{}H", top, left + 3));
+    frame.push_str("\x1b[7m открыть файл — Ctrl+O закрыть \x1b[0m");
+
+    // фон: боковые рамки и очистка внутренней области
+    for r in 1..h.saturating_sub(1) {
+        frame.push_str(&format!("\x1b[{};{}H{}", top + r, left, dim));
+        frame.push('│');
+        frame.push_str(&" ".repeat(w.saturating_sub(2)));
+        frame.push('│');
+        frame.push_str(RESET);
+    }
+    // нижняя рамка
+    frame.push_str(&format!("\x1b[{};{}H{}", top + h - 1, left, dim));
+    frame.push_str(&format!("└{}┘", "─".repeat(w.saturating_sub(2))));
+    frame.push_str(RESET);
+
+    // строка фильтра
+    let filter_label = " фильтр: ";
+    let filter_max = w.saturating_sub(2 + filter_label.len() + 1);
+    let filter_text: String = dialog
+        .filter
+        .chars()
+        .rev()
+        .take(filter_max)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    frame.push_str(&format!("\x1b[{};{}H", top + 2, left + 2));
+    frame.push_str(&sgr_open(&Style::default().with_bold(), t.profile));
+    frame.push_str(filter_label);
+    frame.push_str(&filter_text);
+    frame.push_str(RESET);
+
+    // строки дерева
+    let rows = dialog.rows();
+    let tree_top = top + 3;
+    let tree_h = h.saturating_sub(4); // фильтр + подсказка + рамки
+    let sel_row = dialog.selected.min(rows.len().saturating_sub(1));
+    let vis_top = sel_row
+        .saturating_sub(tree_h.saturating_sub(1))
+        .min(sel_row);
+    let name_max = w.saturating_sub(6);
+    for (i, r) in rows.iter().skip(vis_top).take(tree_h).enumerate() {
+        let is_sel = vis_top + i == sel_row;
+        frame.push_str(&format!("\x1b[{};{}H", tree_top + i, left + 2));
+        if is_sel {
+            frame.push_str(sel);
+        }
+        let indent = "  ".repeat(r.depth + usize::from(!r.up));
+        let marker = if r.is_dir { "▸ " } else { "  " };
+        let full = format!("{indent}{marker}{}", r.name);
+        let n = full.chars().count();
+        let name = if n > name_max {
+            let cut: String = full.chars().take(name_max - 1).collect();
+            format!("{cut}…")
+        } else {
+            full
+        };
+        if r.is_dir {
+            frame.push_str(&sgr_open(&Style::marker(), t.profile));
+        }
+        frame.push_str(&name);
+        frame.push_str(RESET);
+    }
+
+    // подсказка
+    let hint =
+        " печатайте для фильтра · Enter открыть/раскрыть · ←→ свернуть/раскрыть · .. — вверх ";
+    frame.push_str(&format!("\x1b[{};{}H{}", top + h - 2, left + 1, dim));
+    frame.push_str(&hint.chars().take(w.saturating_sub(2)).collect::<String>());
+    frame.push_str(RESET);
+}
+
 fn visible_width(ansi: &str) -> usize {
     let mut plain = String::with_capacity(ansi.len());
     let mut chars = ansi.chars().peekable();
@@ -379,14 +590,36 @@ fn draw(t: &mut Tui) -> Result<(), String> {
         frame.push_str(&t.status);
     }
 
-    // курсор в позицию редактора
-    let cur_screen_row = t.editor.row.saturating_sub(t.ed_top) + 1;
-    let cur_screen_col = gutter + (t.editor.col - t.x_off) + 1;
-    frame.push_str(&format!(
-        "\x1b[{};{}H",
-        cur_screen_row.min(t.rows),
-        cur_screen_col.min(t.cols)
-    ));
+    // диалог Ctrl+O — оверлей поверх
+    if t.dialog.is_some() {
+        draw_dialog(t, &mut frame);
+    }
+
+    // курсор: в диалоге — конец строки фильтра, иначе позиция редактора
+    if t.dialog.is_some() {
+        let (top, left) = dialog_origin(t);
+        let filter_col = left
+            + 2
+            + " фильтр: ".len()
+            + t.dialog
+                .as_ref()
+                .map(|d| d.filter.chars().count())
+                .unwrap_or(0)
+            + 1;
+        frame.push_str(&format!(
+            "\x1b[{};{}H",
+            (top + 2).min(t.rows),
+            filter_col.min(t.cols)
+        ));
+    } else {
+        let cur_screen_row = t.editor.row.saturating_sub(t.ed_top) + 1;
+        let cur_screen_col = gutter + (t.editor.col - t.x_off) + 1;
+        frame.push_str(&format!(
+            "\x1b[{};{}H",
+            cur_screen_row.min(t.rows),
+            cur_screen_col.min(t.cols)
+        ));
+    }
     frame.push_str("\x1b[?25h");
 
     io::stdout()

@@ -160,11 +160,57 @@ def main():
 
     if not results.get("диск: правки записаны", True):
         print("на диске:", repr(open(HOME_TEST + "/doc.md").read()))
+    # третий прогон: Ctrl+O — файловый диалог с фильтром .md
+    shutil.rmtree(HOME_TEST, ignore_errors=True)
+    os.makedirs(HOME_TEST + "/заметки")
+    open(HOME_TEST + "/doc.md", "w").write("# Черновик\n")
+    open(HOME_TEST + "/заметки/другая.md", "w").write("# Другая\n\nсодержимое из дерева\n")
+    open(HOME_TEST + "/картинка.txt", "w").write("не md\n")
+    pid, fd = spawn(HOME_TEST + "/doc.md")
+    buf = bytearray()
+    pump = make_pump(fd, buf)
+    pump(1.5)
+    key(fd, buf, b"\x0f", 0.8)                    # Ctrl+O
+    frame4 = bytes(buf).decode("utf-8", errors="replace")
+    results["Ctrl+O: диалог открыт"] = "открыть файл" in frame4[-3000:]
+    results["Ctrl+O: фильтр .md подставлен"] = "фильтр:" in frame4[-3000:] and ".md" in frame4[-3000:]
+    results["Ctrl+O: не-md скрыт"] = "картинка.txt" not in frame4[-3000:]
+    results["Ctrl+O: авто-раскрытие заметок"] = "другая.md" in frame4[-3000:]
+    key(fd, buf, b"\x1bOB" * 2, 0.4)              # к «другая.md»
+    key(fd, buf, b"\r", 0.8)                      # открыть
+    frame5 = bytes(buf).decode("utf-8", errors="replace")
+    results["Ctrl+O: файл открыт"] = "открыто: другая.md" in frame5[-1200:] and "содержимое из дерева" in frame5[-2500:]
+    if not results["Ctrl+O: файл открыт"]:
+        print("--- frame5, что после Enter ---")
+        print(repr(frame5[-700:]))
+    results["Ctrl+O: диалог закрылся"] = "открыть файл" not in frame5[-800:]
+    time.sleep(0.3)
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        alive = done == 0
+    except ChildProcessError:
+        alive = False
+    if alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
     ok = True
     for name, res in results.items():
         print(("PASS " if res else "FAIL ") + name)
         ok = ok and res
     if not ok:
+        try:
+            print("--- frame5 хвост ---")
+            print(repr(frame5[-400:]))
+        except Exception:
+            pass
         print("--- frame2 (после Ctrl+S), хвост ---")
         try:
             print(repr(frame2[-500:]))

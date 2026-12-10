@@ -10,6 +10,7 @@ pub mod ansi;
 mod blocks;
 pub mod editor;
 mod entities;
+pub mod filetree;
 pub mod highlight;
 mod html_events;
 mod inline;
