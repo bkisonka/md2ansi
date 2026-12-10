@@ -50,19 +50,25 @@ struct Tui {
     dialog: Option<FileTree>,
     /// Enter в диалоге при грязном буфере: второй Enter открывает без сохранения
     open_pending: bool,
+    /// запрос имени при первом Ctrl+S без файла: Some(набранное имя)
+    save_as: Option<String>,
 }
 
 const DIVIDER: &str = "│";
 
 pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
-    if path.is_none() {
-        return Err("--tui требует имя файла (чтение из stdin не поддерживается)".into());
-    }
-    let path = path.clone().unwrap();
-    let text = if path.exists() {
-        fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?
-    } else {
-        String::new()
+    // без имени файла — пустой буфер: файл выбирается через Ctrl+O,
+    // имя для сохранения спрашивается при первом Ctrl+S
+    let (text, path) = match path {
+        Some(p) => {
+            let text = if p.exists() {
+                fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?
+            } else {
+                String::new()
+            };
+            (text, Some(p.clone()))
+        }
+        None => (String::new(), None),
     };
 
     let tty = Tty::enable()?;
@@ -77,7 +83,7 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
     let profile = ColorMode::Auto.detect(io::stdout().is_terminal());
     let mut t = Tui {
         editor: Editor::new(&text),
-        path: Some(path),
+        path,
         dirty: false,
         quit_pending: false,
         parser: MdParser::new(),
@@ -92,6 +98,7 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
         profile,
         dialog: None,
         open_pending: false,
+        save_as: None,
     };
     t.refresh_preview();
     t.set_status(
@@ -126,6 +133,12 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             }
             let was_pending = t.quit_pending;
             t.quit_pending = false;
+            if t.save_as.is_some() {
+                // запрос имени: любой другой ключ сбрасывает «ещё раз»-состояния
+                save_as_key(t, key);
+                force_draw = true;
+                continue;
+            }
             if t.dialog.is_some() {
                 dialog_key(t, key);
                 force_draw = true;
@@ -163,12 +176,18 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
                 Key::PageUp => t.editor.page_up(pane_h(t)),
                 Key::PageDown => t.editor.page_down(pane_h(t)),
                 Key::Ctrl('s') => {
-                    match save(t) {
-                        Ok(()) => t.set_status("сохранено", false),
-                        Err(e) => t.set_status(&e, true),
+                    if t.path.is_none() {
+                        // файла ещё нет: спрашиваем имя в строке статуса
+                        t.save_as = Some(String::new());
+                        force_draw = true;
+                    } else {
+                        match save(t) {
+                            Ok(()) => t.set_status("сохранено", false),
+                            Err(e) => t.set_status(&e, true),
+                        }
+                        // статус по факту сохранения; контент не менялся
+                        draw(t)?;
                     }
-                    // статус по факту сохранения; контент не менялся
-                    draw(t)?;
                 }
                 Key::Ctrl('q') => {
                     if t.dirty && !was_pending {
@@ -223,6 +242,39 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             clamp_scrolls(t);
             draw(t)?;
         }
+    }
+}
+
+/// Клавиши запроса имени (Ctrl+S без файла): имя вводится в строке статуса,
+/// Enter сохраняет в каталог запуска, пустой Enter — отмена.
+fn save_as_key(t: &mut Tui, key: Key) {
+    let Some(prompt) = t.save_as.as_mut() else {
+        return;
+    };
+    match key {
+        Key::Char(c) => prompt.push(c),
+        Key::Backspace => {
+            prompt.pop();
+        }
+        Key::Ctrl('q') => {
+            // отмена: Ctrl+Q в запросе не выходит из редактора
+            t.save_as = None;
+            t.set_status("сохранение отменено — Ctrl+S спросит имя снова", false);
+        }
+        Key::Enter => {
+            let name = prompt.trim().to_string();
+            t.save_as = None;
+            if name.is_empty() {
+                t.set_status("сохранение отменено — имя пустое", true);
+                return;
+            }
+            t.path = Some(PathBuf::from(&name));
+            match save(t) {
+                Ok(()) => t.set_status(&format!("сохранено: {name}"), false),
+                Err(e) => t.set_status(&e, true),
+            }
+        }
+        _ => {}
     }
 }
 
@@ -603,7 +655,14 @@ fn draw(t: &mut Tui) -> Result<(), String> {
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    let bar = format!(" {file}{pos}{lint_msg} │ Ctrl+S сохранить · Ctrl+Q выход");
+    let bar = if let Some(name) = &t.save_as {
+        // запрос имени: вся строка статуса — подсказка ввода
+        format!(
+            " сохранить как: {name}▌  (Enter — сохранить в каталог запуска, пустое имя — отмена)"
+        )
+    } else {
+        format!(" {file}{pos}{lint_msg} │ Ctrl+S сохранить · Ctrl+O открыть · Ctrl+Q выход")
+    };
     let visible = str_width(&bar).min(t.cols);
     frame.push_str("\x1b[7m");
     frame.push_str(&bar.chars().take(t.cols).collect::<String>());

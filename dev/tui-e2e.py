@@ -28,7 +28,8 @@ def spawn(path):
         os.environ["COLUMNS"] = "120"
         os.environ["LINES"] = "30"
         os.environ["MD2ANSI_TUI_TRACE"] = "1"
-        os.execvp(BIN, [BIN, "--tui", path])
+        argv = [BIN, "--tui"] + ([path] if path else [])
+        os.execvp(BIN, argv)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
     return pid, fd
 
@@ -234,6 +235,55 @@ def main():
         os.close(fd)
     except OSError:
         pass
+
+    # пятый прогон: БЕЗ файла — пустой буфер, Ctrl+S спрашивает имя
+    shutil.rmtree(HOME_TEST, ignore_errors=True)
+    os.makedirs(HOME_TEST)
+    prev_cwd = os.getcwd()
+    os.chdir(HOME_TEST)
+    pid, fd = spawn(None)
+    buf = bytearray()
+    pump = make_pump(fd, buf)
+    pump(1.5)
+    results["без файла: пустой буфер, без ошибки"] = "требует имя файла" not in bytes(buf).decode("utf-8", errors="replace")
+    key(fd, buf, "# Заметка".encode(), 0.5)
+    key(fd, buf, b"\r", 0.3)
+    key(fd, buf, "текст".encode(), 0.5)
+    key(fd, buf, b"\x13", 0.6)                     # Ctrl+S → запрос имени
+    frame7 = bytes(buf).decode("utf-8", errors="replace")
+    results["без файла: запрос имени"] = "сохранить как:" in frame7[-1100:]
+    key(fd, buf, b"\r", 0.6)                       # пустой Enter → отмена
+    frame8 = bytes(buf).decode("utf-8", errors="replace")
+    results["без файла: отмена пустым Enter"] = "отменено" in frame8[-1100:]
+    key(fd, buf, b"\x13", 0.6)                     # Ctrl+S снова
+    key(fd, buf, "новый.md".encode(), 0.5)
+    key(fd, buf, b"\r", 0.8)                       # сохранить
+    frame9 = bytes(buf).decode("utf-8", errors="replace")
+    results["без файла: сохранено под именем"] = "сохранено: новый.md" in frame9[-1100:]
+    results["без файла: диск записан"] = "Заметка" in open(HOME_TEST + "/новый.md").read()
+    key(fd, buf, b"\x0f", 0.8)                     # Ctrl+O — диалог видит файл
+    frame10 = bytes(buf).decode("utf-8", errors="replace")
+    results["без файла: диалог видит новый файл"] = "новый.md" in frame10[-2600:]
+    key(fd, buf, b"\x0f", 0.4)                     # закрыть диалог
+    key(fd, buf, b"\x11", 0.8)                     # Ctrl+Q — буфер чист
+    time.sleep(0.3)
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        alive = done == 0
+    except ChildProcessError:
+        alive = False
+    results["без файла: выход"] = not alive
+    if alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    os.chdir(prev_cwd)
 
     ok = True
     for name, res in results.items():
