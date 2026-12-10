@@ -5,16 +5,20 @@
  * loading), которых у CLI нет по политике, нормализуются — как в
  * test/md-editor.test.js.
  *
- * Запуск из корня репозитория:
- *   md2ansi/target/debug/md2ansi --html ФАЙЛ > /tmp/rust.html
- *   node md2ansi/dev/js-equivalence.js ФАЙЛ /tmp/js.html
+ * Нужен соседний клон mdreader (JS-референс парсера) — путь берётся из
+ * MDREADER_DIR либо ../mdreader относительно этого репозитория.
+ *
+ * Запуск из корня этого репозитория (рядом лежит ../mdreader):
+ *   cargo build
+ *   ./target/debug/md2ansi --html ФАЙЛ > /tmp/rust.html
+ *   node dev/js-equivalence.js ФАЙЛ /tmp/js.html
  *   diff /tmp/rust.html /tmp/js.html
  */
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
 
-const ROOT = path.join(__dirname, '..', '..');
+const ROOT = process.env.MDREADER_DIR || path.join(__dirname, '..', '..', 'mdreader');
 const SRC = fs.readFileSync(path.join(ROOT, 'md-editor.js'), 'utf8');
 const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
   url: 'http://localhost/',
