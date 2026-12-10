@@ -100,7 +100,7 @@ impl Editor {
     pub fn enter(&mut self) {
         let byte = byte_col(&self.lines[self.row], self.col);
         let tail = self.lines[self.row][byte..].to_string();
-        self.lines[self.row].truncate_bytes(byte);
+        self.lines[self.row].truncate(byte);
         self.lines.insert(self.row + 1, tail);
         self.row += 1;
         self.col = 0;
@@ -164,16 +164,6 @@ impl Editor {
     pub fn page_down(&mut self, page: usize) {
         self.row = (self.row + page).min(self.lines.len().saturating_sub(1));
         self.col = self.goal_col.min(self.line_len(self.row));
-    }
-}
-
-trait TruncateBytes {
-    fn truncate_bytes(&mut self, at: usize);
-}
-
-impl TruncateBytes for String {
-    fn truncate_bytes(&mut self, at: usize) {
-        *self = self[..at].to_string();
     }
 }
 

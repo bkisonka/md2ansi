@@ -1,8 +1,9 @@
 //! Линтер разметки — верный порт md-editor.js:1064–1125.
 //!
 //! Проверки подавляются на строках внутри заборов кода (маска от парсера;
-//! при несовпадении длины — линейный скан как в JS). Без автофикса —
-//! это отдельная задача (фаза 2+).
+//! при несовпадении длины — линейный скан как в JS). Здесь же автофикс для
+//! --fix (`fix`, в конце файла): пробел после решёток, закрывающая кавычка,
+//! хвостовые пробелы, закрыватель незакрытого забора.
 
 use crate::blocks::{fence_at, is_table_sep, split_cells, Mask};
 use crate::tabs::Tabs;
@@ -44,6 +45,9 @@ fn strip_quote_prefixes(l: &str) -> &str {
 }
 
 /// Линейный скан заборов (fallback, если маска парсера не подошла).
+/// Не знает про блоки кода с отступом: забор с отступом 4+ парсер считает
+/// кодом, скан — обычной строкой (закреплено в `linear_scan_matches_mask`).
+/// `closes_fence` тут не нужен: закрыватель проверяет `fence_candidate`.
 fn linear_fence_scan(lines: &[&str], tabs: &Tabs) -> (Vec<bool>, bool) {
     let mut fenced = vec![false; lines.len()];
     let mut in_fence: Option<crate::blocks::Fence> = None;
@@ -284,8 +288,6 @@ fn inline_link_urls(l: &str) -> Vec<String> {
     urls
 }
 
-// Согласованность маски и линейного скана покрывается тестами выше;
-// closes_fence в fallback-скане не нужен — там собственная проверка закрывателя.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +340,36 @@ mod tests {
         assert_eq!(is2.len(), 1);
         assert_eq!(is2[0].line, 2, "незакрытый забор — на последней строке");
         assert!(!is2[0].warn);
+    }
+
+    #[test]
+    fn linear_scan_matches_mask() {
+        // пустая маска (другая длина) включает линейный скан заборов —
+        // на обычных текстах он даёт те же результаты, что и маска парсера
+        let p = MdParser::new();
+        for text in [
+            "```js\n  #нет   \n```\n#нет\n",
+            "> ```\n> #нет\n> ```\n#нет\n",
+            "```\nнезакрыт\n",
+            "~~~\n#нет\n~~~\n#нет\n",
+            "```js\n#нет\n```\nтекст  ",
+            "#нет\n",
+        ] {
+            let (_, mask) = p.parse_with_mask(text);
+            let via_mask = lint(text, &mask, p.tabs());
+            let via_scan = lint(text, &Mask::default(), p.tabs());
+            assert_eq!(format!("{via_mask:?}"), format!("{via_scan:?}"), "{text:?}");
+        }
+        // известное расхождение: забор с отступом 4+ для парсера — блок кода
+        // (строки не проверяются), для скана — обычный текст, и обе линии
+        // забора получают ложное «нечётное число кавычек». На практике fallback
+        // не срабатывает: маска всегда от парсера того же текста.
+        let text = "    ```\n    #нет\n    ```\n";
+        let (_, mask) = p.parse_with_mask(text);
+        assert!(lint(text, &mask, p.tabs()).is_empty());
+        let scan = lint(text, &Mask::default(), p.tabs());
+        let lines: Vec<usize> = scan.iter().map(|i| i.line).collect();
+        assert_eq!(lines, vec![1, 3]);
     }
 
     #[test]
@@ -463,7 +495,6 @@ fn insert_space_after_hashes(l: &str) -> String {
 /// закрыватель незакрытого забора с его префиксом.
 pub fn fix(text: &str) -> String {
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    let mut fixes = 0usize;
     let mut in_fence = false;
     // закрыватель повторяет префикс открывателя: отступ и маркеры цитат
     // определяют контейнер, тот же символ и длина закрывают именно его
@@ -509,7 +540,6 @@ pub fn fix(text: &str) -> String {
         }
         if changed {
             lines[idx] = l;
-            fixes += 1;
         }
     }
     if in_fence {
@@ -524,9 +554,7 @@ pub fn fix(text: &str) -> String {
         if trailing_nl {
             lines.push(String::new());
         }
-        fixes += 1;
     }
-    let _ = fixes;
     lines.join("\n")
 }
 

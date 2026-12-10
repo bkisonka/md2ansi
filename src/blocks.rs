@@ -985,13 +985,9 @@ fn parse_list(
         h.marker.clone()
     };
     let ordered_delim = if ordered { h.marker.as_bytes()[1] } else { 0 };
-    // Правило спеки: 4+ пробела после маркера — содержимое с отступом маркер+1,
-    // лишние пробелы остаются частью содержимого (могут начать блок кода).
-    // afterMarker = длина пробельного прогона (в JS — m[3].length − m[4].length)
+    // afterMarker = длина пробельного прогона после маркера
+    // (в JS — m[3].length − m[4].length)
     let after_of = |hm: &ItemHead| -> usize { hm.tail.chars().count() };
-    let after_marker = after_of(&h);
-    let _content_col =
-        h.indent_chars + h.marker.chars().count() + if after_marker > 4 { 1 } else { after_marker };
     let mut items: Vec<ListItem> = Vec::new();
     let mut cur: Option<ListItem> = None;
     let mut loose = false;
@@ -1102,6 +1098,9 @@ fn parse_list(
             // пункт с пустой первой строкой: отступ содержимого всегда маркер+1
             let blank_item = hm.rest.is_none() || hm.rest.as_deref() == Some("");
             let after_m = after_of(hm);
+            // правило спеки: 4+ пробела после маркера — содержимое с отступом
+            // маркер+1, лишние пробелы остаются частью содержимого (могут
+            // начать блок кода)
             let col = if blank_item {
                 hm.indent_chars + hm.marker.chars().count() + 1
             } else {
@@ -1109,7 +1108,7 @@ fn parse_list(
             };
             let first_content = char_slice_from(&ex, col);
             para_open = para_open_after(&first_content);
-            let mut item = ListItem {
+            let item = ListItem {
                 content: vec![first_content.clone()],
                 origin: vec![origin_at(ctx, i)],
                 kinds: vec![Kind::Text],
@@ -1122,7 +1121,6 @@ fn parse_list(
             } else {
                 deep_block = is_list_marker_line(&first_content);
             }
-            let _ = &mut item;
             cur = Some(item);
             i += 1;
             continue;
@@ -1160,7 +1158,6 @@ fn parse_list(
             if !matches!(kind, Kind::Blank | Kind::Deep) {
                 continue;
             }
-            let _prev = it.content[..b].iter().any(|x| !js_trim(x).is_empty());
             let after = it.content[b + 1..].iter().find(|x| !js_trim(x).is_empty());
             let Some(after) = after else {
                 continue;
