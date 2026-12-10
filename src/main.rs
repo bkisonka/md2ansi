@@ -7,6 +7,7 @@
 //! 1 — ошибка ввода-вывода/использования, 1 от --lint при error-находках.
 
 use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
 
 use md2ansi::ansi::{sgr_open, ColorMode, Profile, Style, RESET};
 use md2ansi::lint::{lint, LintIssue};
@@ -34,6 +35,8 @@ md2ansi — Markdown → ANSI для терминала (порт парсера
     --lint           отчёт о проблемах разметки; exit 1 при ошибках
     --fix            исправленная разметка вместо ANSI (stdout)
     --write          с --fix: записать исправления в файлы (не для stdin)
+    --tui ФАЙЛ       редактор с живым превью: слева текст, справа рендер;
+                     Ctrl+S сохранить, Ctrl+Q выйти (повторно — без сохранения)
     -h, --help       эта справка
     -V, --version    версия
 
@@ -61,6 +64,7 @@ struct Args {
     lint: bool,
     fix: bool,
     write: bool,
+    tui: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -74,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         lint: false,
         fix: false,
         write: false,
+        tui: false,
     };
     // разворачиваем форму «--флаг=значение» в два элемента
     let mut flat: Vec<String> = Vec::new();
@@ -124,6 +129,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--lint" => out.lint = true,
             "--fix" => out.fix = true,
             "--write" => out.write = true,
+            "--tui" => out.tui = true,
             "-" => out.files.push("-".to_string()),
             _ if a.starts_with("--") => return Err(format!("неизвестный флаг «{a}» (см. --help)")),
             _ => out.files.push(a.to_string()),
@@ -159,6 +165,10 @@ fn main() {
         eprintln!("md2ansi: --write имеет смысл только вместе с --fix");
         std::process::exit(1);
     }
+    if parsed.tui && (parsed.fix || parsed.write || parsed.lint || parsed.html) {
+        eprintln!("md2ansi: --tui несовместим с --fix/--write/--lint/--html");
+        std::process::exit(1);
+    }
     if parsed.fix && (parsed.lint || parsed.html) {
         eprintln!("md2ansi: --fix несовместим с --lint/--html");
         std::process::exit(1);
@@ -168,6 +178,16 @@ fn main() {
 }
 
 fn run(args: &Args) -> i32 {
+    if args.tui {
+        let path = args.files.iter().find(|f| f != &"-").map(PathBuf::from);
+        return match md2ansi::tui::run(&path) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("md2ansi: {e}");
+                1
+            }
+        };
+    }
     let names: Vec<String> = if args.files.is_empty() {
         vec!["-".to_string()]
     } else {

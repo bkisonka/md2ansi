@@ -1,0 +1,396 @@
+//! TUI (md2ansi --tui): слева — буфер правки, справа — живой ANSI-рендер.
+//!
+//! Принципы: один write() на кадр (без мерцания), ререндер превью на каждую
+//! правку (парсер тотален и быстр), превью следует за курсором пропорционально,
+//! Ctrl+S — сохранить, Ctrl+Q — выйти (второй раз — без сохранения).
+
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
+
+use crate::ansi::{ColorMode, Profile, RESET};
+use crate::editor::Editor;
+use crate::input::{decode, read_more, Key};
+use crate::lint::lint;
+use crate::parser::MdParser;
+use crate::render_terminal::{render, RenderOpts};
+use crate::tty::{install_panic_hook, RestoreOnDrop, Tty};
+use crate::width::str_width;
+
+fn trace() -> bool {
+    std::env::var("MD2ANSI_TUI_TRACE").is_ok()
+}
+
+/// Строка превью: готовый ANSI + видимая ширина.
+struct PvLine {
+    ansi: String,
+    #[allow(dead_code)] // ширина — задел под горизонтальный скролл превью
+    width: usize,
+}
+
+struct Tui {
+    editor: Editor,
+    path: Option<PathBuf>,
+    dirty: bool,
+    quit_pending: bool,
+    parser: MdParser,
+    lint_count: usize,
+    preview: Vec<PvLine>,
+    /// верхняя видимая строка редактора и превью
+    ed_top: usize,
+    pv_top: usize,
+    /// горизонтальный сдвиг редактора (в символах)
+    x_off: usize,
+    rows: usize,
+    cols: usize,
+    status: String,
+    profile: Profile,
+}
+
+const DIVIDER: &str = "│";
+
+pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
+    if path.is_none() {
+        return Err("--tui требует имя файла (чтение из stdin не поддерживается)".into());
+    }
+    let path = path.clone().unwrap();
+    let text = if path.exists() {
+        fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+
+    let tty = Tty::enable()?;
+    install_panic_hook();
+    let guard = RestoreOnDrop(tty);
+
+    // alternate screen, курсор приложений не трогаем, вставка-скобки выключена
+    print!("\x1b[?1049h\x1b[?2004l\x1b[?1000l");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+
+    let (rows, cols) = Tty::size()?;
+    let profile = ColorMode::Auto.detect(io::stdout().is_terminal());
+    let mut t = Tui {
+        editor: Editor::new(&text),
+        path: Some(path),
+        dirty: false,
+        quit_pending: false,
+        parser: MdParser::new(),
+        lint_count: 0,
+        preview: Vec::new(),
+        ed_top: 0,
+        pv_top: 0,
+        x_off: 0,
+        rows,
+        cols,
+        status: String::new(),
+        profile,
+    };
+    t.refresh_preview();
+    t.set_status("Ctrl+S — сохранить, Ctrl+Q — выход", false);
+    event_loop(&mut t, &guard.0)
+}
+
+fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
+    let mut inbuf: Vec<u8> = Vec::new();
+    draw(t)?;
+    loop {
+        if tty.took_resize() {
+            let (rows, cols) = Tty::size()?;
+            t.rows = rows;
+            t.cols = cols;
+            t.set_status("размер терминала обновлён", false);
+            t.refresh_preview();
+            draw(t)?;
+        }
+        read_more(&mut inbuf);
+        if inbuf.is_empty() {
+            continue;
+        }
+        let mut edited = false;
+        while let Some((key, eaten)) = decode(&inbuf) {
+            inbuf.drain(..eaten);
+            if trace() {
+                eprintln!("[ключ {key:?}] буфер={}", inbuf.len());
+            }
+            let was_pending = t.quit_pending;
+            t.quit_pending = false;
+            match key {
+                Key::Char(c) => {
+                    t.editor.insert_char(c);
+                    edited = true;
+                }
+                Key::Tab => {
+                    t.editor.insert_str("    ");
+                    edited = true;
+                }
+                Key::Enter => {
+                    t.editor.enter();
+                    edited = true;
+                }
+                Key::Backspace => {
+                    if t.editor.backspace() {
+                        edited = true;
+                    }
+                }
+                Key::Delete => {
+                    if t.editor.delete() {
+                        edited = true;
+                    }
+                }
+                Key::Up => t.editor.up(),
+                Key::Down => t.editor.down(),
+                Key::Left => t.editor.left(),
+                Key::Right => t.editor.right(),
+                Key::Home => t.editor.home(),
+                Key::End => t.editor.end(),
+                Key::PageUp => t.editor.page_up(pane_h(t)),
+                Key::PageDown => t.editor.page_down(pane_h(t)),
+                Key::Ctrl('s') => {
+                    match save(t) {
+                        Ok(()) => t.set_status("сохранено", false),
+                        Err(e) => t.set_status(&e, true),
+                    }
+                    // статус по факту сохранения; контент не менялся
+                    draw(t)?;
+                }
+                Key::Ctrl('q') => {
+                    if t.dirty && !was_pending {
+                        t.quit_pending = true;
+                        t.set_status(
+                            "есть несохранённые изменения — Ctrl+S сохранить или Ctrl+Q ещё раз для выхода",
+                            true,
+                        );
+                        draw(t)?;
+                    } else {
+                        return Ok(());
+                    }
+                }
+                Key::Ctrl('l') => {
+                    let (rows, cols) = Tty::size()?;
+                    t.rows = rows;
+                    t.cols = cols;
+                    t.refresh_preview();
+                }
+                _ => {}
+            }
+        }
+        if edited {
+            t.dirty = true;
+            t.refresh_preview();
+        }
+        clamp_scrolls(t);
+        draw(t)?;
+    }
+}
+
+fn save(t: &mut Tui) -> Result<(), String> {
+    let Some(path) = &t.path else {
+        return Err("файл не задан".into());
+    };
+    fs::write(path, t.editor.text()).map_err(|e| format!("{}: {e}", path.display()))?;
+    t.dirty = false;
+    Ok(())
+}
+
+impl Tui {
+    fn set_status(&mut self, msg: &str, warn: bool) {
+        let t = self;
+        set_status_impl(t, msg, warn);
+    }
+}
+
+fn set_status_impl(t: &mut Tui, msg: &str, warn: bool) {
+    t.status = if warn {
+        format!("\x1b[7m {msg} \x1b[0m")
+    } else {
+        format!("\x1b[2m {msg} \x1b[0m")
+    };
+}
+
+fn pane_h(t: &Tui) -> usize {
+    t.rows.saturating_sub(1).max(1)
+}
+
+impl Tui {
+    /// Пересборка превью и счётчика линта из текущего текста.
+    fn refresh_preview(&mut self) {
+        refresh_preview_impl(self);
+    }
+}
+
+fn refresh_preview_impl(t: &mut Tui) {
+    let text = t.editor.text();
+    let (html, mask) = t.parser.parse_with_mask(&text);
+    t.lint_count = lint(&text, &mask, t.parser.tabs()).len();
+    let pane_w = preview_w(t);
+    let opts = RenderOpts {
+        profile: t.profile,
+        width: pane_w,
+        wrap: true,
+        osc8: false,
+    };
+    let out = render(&html, &opts);
+    t.preview = out
+        .lines()
+        .map(|l| PvLine {
+            ansi: l.to_string(),
+            width: visible_width(l),
+        })
+        .collect();
+}
+
+fn editor_w(t: &Tui) -> usize {
+    (t.cols.saturating_sub(1)) / 2
+}
+
+fn preview_w(t: &Tui) -> usize {
+    t.cols.saturating_sub(1).saturating_sub(editor_w(t) + 1)
+}
+
+fn clamp_scrolls(t: &mut Tui) {
+    let h = pane_h(t);
+    // редактор: курсор в окне
+    if t.editor.row < t.ed_top {
+        t.ed_top = t.editor.row;
+    }
+    if t.editor.row >= t.ed_top + h {
+        t.ed_top = t.editor.row + 1 - h;
+    }
+    // горизонталь: курсор (включая клетку правее конца строки) в окне
+    let content_w = editor_w(t).saturating_sub(gutter_w(t)).max(1);
+    if t.editor.col < t.x_off {
+        t.x_off = t.editor.col;
+    }
+    if t.editor.col + 1 > t.x_off + content_w {
+        t.x_off = t.editor.col + 1 - content_w;
+    }
+    // превью: пропорционально позиции курсора
+    let total = t.preview.len().max(1);
+    let frac = if t.editor.line_count() <= 1 {
+        0.0
+    } else {
+        t.editor.row as f64 / (t.editor.line_count() - 1) as f64
+    };
+    let max_top = total.saturating_sub(h);
+    t.pv_top = ((frac * max_top as f64).round() as usize).min(max_top);
+}
+
+fn gutter_w(t: &Tui) -> usize {
+    digits(t.editor.line_count()) + 1
+}
+
+fn digits(mut n: usize) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// Видимая ширина ANSI-строки (SGR-последовательности вырезаются).
+fn visible_width(ansi: &str) -> usize {
+    let mut plain = String::with_capacity(ansi.len());
+    let mut chars = ansi.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    str_width(&plain)
+}
+
+fn draw(t: &mut Tui) -> Result<(), String> {
+    let h = pane_h(t);
+    let ew = editor_w(t);
+    let gutter = gutter_w(t);
+    let mut frame = String::with_capacity(t.rows * t.cols * 2);
+    frame.push_str("\x1b[?25l"); // курсор спрятан на время кадра
+    frame.push_str("\x1b[H");
+
+    for r in 0..h {
+        let line_idx = t.ed_top + r;
+        frame.push_str(&format!("\x1b[{};1H", r + 1));
+        // гуттер + содержимое строки редактора
+        if line_idx < t.editor.line_count() {
+            let num = format!("{:>w$} ", line_idx + 1, w = digits(t.editor.line_count()));
+            let line = &t.editor.lines[line_idx];
+            let chars: Vec<char> = line.chars().collect();
+            let start = t.x_off.min(chars.len());
+            let end = (t.x_off + ew.saturating_sub(gutter)).min(chars.len());
+            let slice: String = chars[start..end].iter().collect();
+            let visible = str_width(&slice);
+            let pad = ew.saturating_sub(gutter).saturating_sub(visible);
+            frame.push_str(&num);
+            frame.push_str(&slice);
+            frame.push_str(&" ".repeat(pad));
+        } else {
+            frame.push_str(&" ".repeat(ew));
+        }
+        frame.push_str(RESET);
+        // разделитель
+        frame.push_str(DIVIDER);
+        // превью
+        frame.push_str(&format!("\x1b[{};{}H", r + 1, ew + 2));
+        if let Some(pv) = t.preview.get(t.pv_top + r) {
+            frame.push_str(&pv.ansi);
+        }
+        frame.push_str(RESET);
+        frame.push_str("\x1b[K");
+    }
+
+    // статусная строка
+    frame.push_str(&format!("\x1b[{};1H", t.rows));
+    let pos = format!(
+        "{}:{}{} ",
+        t.editor.row + 1,
+        t.editor.col + 1,
+        if t.dirty { " ●" } else { "" }
+    );
+    let lint_msg = if t.lint_count > 0 {
+        format!(" проблем: {}", t.lint_count)
+    } else {
+        String::new()
+    };
+    let file = t
+        .path
+        .as_ref()
+        .map(|p| {
+            p.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let bar = format!(" {file}{pos}{lint_msg} │ Ctrl+S сохранить · Ctrl+Q выход");
+    let visible = str_width(&bar).min(t.cols);
+    frame.push_str("\x1b[7m");
+    frame.push_str(&bar.chars().take(t.cols).collect::<String>());
+    frame.push_str(&" ".repeat(t.cols.saturating_sub(visible)));
+    frame.push_str(RESET);
+    if !t.status.is_empty() {
+        frame.push_str(&t.status);
+    }
+
+    // курсор в позицию редактора
+    let cur_screen_row = t.editor.row.saturating_sub(t.ed_top) + 1;
+    let cur_screen_col = gutter + (t.editor.col - t.x_off) + 1;
+    frame.push_str(&format!(
+        "\x1b[{};{}H",
+        cur_screen_row.min(t.rows),
+        cur_screen_col.min(t.cols)
+    ));
+    frame.push_str("\x1b[?25h");
+
+    io::stdout()
+        .write_all(frame.as_bytes())
+        .map_err(|e| format!("вывод: {e}"))?;
+    io::stdout().flush().map_err(|e| e.to_string())
+}

@@ -217,6 +217,22 @@ impl Style {
     pub fn code_block() -> Self {
         Self::colored((140, 140, 140), 245, 90)
     }
+    /// ключевые слова кода — магента жирная
+    pub fn code_kw() -> Self {
+        Self::colored((200, 140, 255), 141, 95).with_bold()
+    }
+    /// строки кода — зелёный
+    pub fn code_str() -> Self {
+        Self::colored((140, 220, 140), 114, 92)
+    }
+    /// комментарии кода — серый курсив
+    pub fn code_comment() -> Self {
+        Self::colored((120, 120, 120), 243, 90).with_italic()
+    }
+    /// числа кода — циан
+    pub fn code_num() -> Self {
+        Self::colored((110, 200, 220), 81, 96)
+    }
     /// текст цитаты — серый курсивный
     pub fn quote() -> Self {
         Self::colored((150, 150, 150), 245, 90).with_italic()

@@ -8,13 +8,18 @@
 
 pub mod ansi;
 mod blocks;
+pub mod editor;
 mod entities;
+pub mod highlight;
 mod html_events;
 mod inline;
+pub mod input;
 pub mod lint;
 mod parser;
 pub mod render_terminal;
 mod tabs;
+pub mod tty;
+pub mod tui;
 mod unipunct;
 mod util;
 pub mod width;

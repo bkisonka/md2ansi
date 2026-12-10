@@ -9,3 +9,9 @@
 Ссылка [4;38;5;75mдлинная[0m
 [2m (https://example.com/very/long/url/that/needs/wrapping)[0m в
 тексте.
+
+    [38;5;245mfunction greet(name) {[0m
+    [38;5;245m  // приветствие[0m
+    [38;5;245m  const msg = "Привет, " + name;[0m
+    [38;5;245m  return msg.length > 0;[0m
+    [38;5;245m}[0m

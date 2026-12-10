@@ -9,3 +9,9 @@
 Ссылка [4mдлинная[0m
  <https://example.com/very/long/url/that/needs/wrapping> в
 тексте.
+
+    function greet(name) {
+      // приветствие
+      const msg = "Привет, " + name;
+      return msg.length > 0;
+    }
