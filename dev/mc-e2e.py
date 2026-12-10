@@ -4,8 +4,9 @@
 Часть 1 — без mc: распознавание встроенного просмотрщика по окружению
 и вывод для него (чистый текст, в том числе формулы — дословно).
 Часть 2 — живой mc в псевдо-терминале: F3 на тестовом .md, и экран
-просмотрщика сверяется построчно с ожидаемым выводом md2ansi. Отдельный
-прогон: цвета в mc возможны только внешним пейджером (Enter → Open= … | less).
+просмотрщика сверяется построчно с ожидаемым выводом md2ansi. Отдельные
+прогоны: цвета в mc возможны только внешним пейджером (Enter → Open= … |
+less) и правка по F4 — Edit= с редактором md2ansi (--tui).
 
 Почему по экрану, а не по потоку байтов: встроенный просмотрщик mc
 (4.8.33 и текущий master) не разбирает ANSI — ESC он печатает точкой, а тело
@@ -73,6 +74,9 @@ $$
 \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}
 $$
 """
+
+# правка по F4: абзац длиннее панели редактора
+WRAP_DOC = "# Демо\n\n" + " ".join(["слово"] * 40) + "\n"
 
 results = {}
 
@@ -147,7 +151,7 @@ def math_checks():
 
 
 # ---------------------------------------------------------------- часть 2: живой mc
-def setup(view_cmd, open_cmd=None):
+def setup(view_cmd=None, open_cmd=None, edit_cmd=None, doc=DEMO):
     shutil.rmtree(HOME, ignore_errors=True)
     shutil.rmtree(TESTDIR, ignore_errors=True)
     os.makedirs(HOME + "/.config/mc")
@@ -158,11 +162,12 @@ def setup(view_cmd, open_cmd=None):
         f.write("[mc.ext.ini]\nVersion=unknown\n\n[md]\nRegex=\\\\.md$\n")
         if open_cmd:
             f.write("Open=" + open_cmd + "\n")
-        f.write("View=%view{ascii} " + view_cmd + "\n")
-    doc = TESTDIR + "/demo.md"
-    with open(doc, "w") as f:
-        f.write(DEMO)
-    return doc
+        if view_cmd:
+            f.write("View=%view{ascii} " + view_cmd + "\n")
+        if edit_cmd:
+            f.write("Edit=" + edit_cmd + "\n")
+    with open(TESTDIR + "/demo.md", "w") as f:
+        f.write(doc)
 
 
 def mc_is_shown(screen):
@@ -250,6 +255,79 @@ def viewer_screen(view_cmd, rows, cols, open_cmd=None):
     return shown, screen, colored, back
 
 
+def editor_screen(rows, cols):
+    """mc в pty до demo.md, затем F4 — команда Edit= (md2ansi --tui): mc
+    отдаёт редактору терминал, как командам Open=. Возвращает (показался ли
+    редактор md2ansi, мини-экран после F4, вернулся ли mc после Ctrl+Q).
+    Проверяется до рецепта с less: для F4 пейджер не нужен."""
+    setup(edit_cmd=BIN + " --tui %f", doc=WRAP_DOC)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        os.environ["HOME"] = HOME
+        os.chdir(TESTDIR)
+        os.execv(MC, [MC])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    vt = VT(rows, cols)
+    raw = bytearray()
+
+    def pump(seconds, until_quiet=0.0):
+        end = time.time() + seconds
+        last = time.time()
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    d = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not d:
+                    return
+                raw.extend(d)
+                vt.feed(d)
+                last = time.time()
+            elif until_quiet and time.time() - last >= until_quiet:
+                return
+
+    def key(seq, pause=0.8, until_quiet=0.0):
+        try:
+            os.write(fd, seq)
+            pump(pause, until_quiet)
+        except OSError:
+            pass
+
+    pump(3.0)                    # старт mc
+    key(b"\t")                   # активная панель — левая
+    key(b"\x1bOB")               # курсор вниз: /.. → demo.md
+    mark = len(raw)
+    key(b"\x1bOS", 3.0, 1.0)     # F4 — редактор через mc.ext.ini
+    frame = bytes(raw[mark:])
+    # редактор стартует с альтернативного экрана и рисует кадр целиком
+    shown = b"\x1b[?1049h" in frame and b"\x1b[?25l\x1b[H" in frame
+    screen = vt.text().split("\n")
+    cursor = (vt.x, vt.y)
+    key(b"\x11", 2.0, 1.0)       # Ctrl+Q: буфер чист — редактор выходит
+    back = mc_is_shown(vt.text().split("\n"))
+    for seq in (b"\x1b[21~", b"\x1b[21~", b"y"):  # выход: F10, F10, «Yes» в диалоге
+        try:
+            os.write(fd, seq)
+        except OSError:
+            break
+        pump(1.0)
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError):
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    shutil.rmtree(HOME, ignore_errors=True)
+    shutil.rmtree(TESTDIR, ignore_errors=True)
+    return shown, screen, cursor, back
+
+
 def first_diff(got, exp):
     for n, (g, e) in enumerate(zip(got, exp)):
         if g != e:
@@ -278,6 +356,18 @@ def live_mc_checks():
               garbage is None, joined[:300])
         check(name + ": строки не шире терминала",
               all(display_width(line) <= cols for line in data))
+
+    # Правка по F4: Edit= открывает редактор md2ansi — он переносит строки
+    # по ширине панели (у встроенного mcedit переноса по ширине окна нет)
+    shown, screen, cursor, back = editor_screen(24, 80)
+    check("F4: mc открыл редактор md2ansi (Edit= … --tui %f)", shown)
+    six = "слово " * 6
+    left = [line[:(80 - 1) // 2].rstrip() for line in screen]
+    check("F4: длинная строка в панели правки перенесена по ширине панели",
+          len(left) > 3 and left[2] == "3 " + six.rstrip() and left[3] == "  " + six.rstrip(),
+          repr(left[:5]))
+    check("F4: курсор стоит в панели правки", cursor == (2, 0), repr(cursor))
+    check("F4: Ctrl+Q возвращает в mc", back is True)
 
     # Цвета в mc — только внешним пейджером. У команд Open= stdin остаётся
     # терминалом, поэтому ширина берётся у stty; q возвращает в mc

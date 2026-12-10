@@ -3,6 +3,9 @@
 //! Принципы: один write() на кадр (без мерцания), ререндер превью на каждую
 //! правку (парсер тотален и быстр), превью следует за курсором пропорционально,
 //! Ctrl+S — сохранить, Ctrl+Q — выйти (второй раз — без сохранения).
+//! Строки длиннее панели правки переносятся по словам по её ширине: буфер
+//! хранит логические строки и курсор в символах, а экранные строки и цель
+//! вертикального движения (в клетках) считает этот модуль.
 //!
 //! Цикл событий ждёт ввода через poll: SIGWINCH прерывает ожидание, поэтому
 //! размер обновляется сразу, а не после следующей клавиши. Все накопившиеся за
@@ -58,11 +61,13 @@ struct Tui {
     lint_count: usize,
     /// строки превью — готовый ANSI на ширину панели
     preview: Vec<String>,
-    /// верхняя видимая строка редактора и превью
-    ed_top: usize,
+    /// верхняя видимая строка: для панели правки — экранная (логическая строка,
+    /// номер её сегмента в переносе), для превью — строка рендера
+    top: (usize, usize),
     pv_top: usize,
-    /// горизонтальный сдвиг редактора (в клетках терминала)
-    x_off: usize,
+    /// клетка цели вертикального движения — от начала экранной строки курсора;
+    /// None — цель берётся из текущего положения курсора
+    goal: Option<usize>,
     rows: usize,
     cols: usize,
     /// сообщение в строке статуса (пустое — нет)
@@ -134,9 +139,9 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
         parser: MdParser::new(),
         lint_count: 0,
         preview: Vec::new(),
-        ed_top: 0,
+        top: (0, 0),
         pv_top: 0,
-        x_off: 0,
+        goal: None,
         rows,
         cols,
         status: String::new(),
@@ -159,6 +164,9 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
     loop {
         if tty.took_resize() {
             resize(t, Tty::size());
+            // ширина панели изменилась — экранные строки пересобрались, окно
+            // могло начаться с несуществующего сегмента
+            clamp_scrolls(t);
             draw(t)?;
         }
         if inbuf.is_empty() {
@@ -241,52 +249,54 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
                     if t.mode == Mode::View {
                         t.pv_top = t.pv_top.saturating_sub(1);
                     } else {
-                        t.editor.up();
+                        move_vertical(t, false, 1);
                     }
                 }
                 Key::Down => {
                     if t.mode == Mode::View {
                         t.pv_top = (t.pv_top + 1).min(t.preview.len().saturating_sub(1));
                     } else {
-                        t.editor.down();
+                        move_vertical(t, true, 1);
                     }
                 }
                 Key::Left => {
                     if t.mode == Mode::Edit {
                         t.editor.left();
+                        t.goal = None;
                     }
                 }
                 Key::Right => {
                     if t.mode == Mode::Edit {
                         t.editor.right();
+                        t.goal = None;
                     }
                 }
                 Key::Home => {
                     if t.mode == Mode::View {
                         t.pv_top = 0;
                     } else {
-                        t.editor.home();
+                        move_home(t);
                     }
                 }
                 Key::End => {
                     if t.mode == Mode::View {
                         t.pv_top = t.preview.len().saturating_sub(pane_h(t));
                     } else {
-                        t.editor.end();
+                        move_end(t);
                     }
                 }
                 Key::PageUp => {
                     if t.mode == Mode::View {
                         t.pv_top = t.pv_top.saturating_sub(pane_h(t));
                     } else {
-                        t.editor.page_up(pane_h(t));
+                        move_vertical(t, false, pane_h(t));
                     }
                 }
                 Key::PageDown => {
                     if t.mode == Mode::View {
                         t.pv_top = (t.pv_top + pane_h(t)).min(t.preview.len().saturating_sub(1));
                     } else {
-                        t.editor.page_down(pane_h(t));
+                        move_vertical(t, true, pane_h(t));
                     }
                 }
                 Key::Ctrl('s') => {
@@ -339,6 +349,7 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             // сообщение статуса относилось к прошлому состоянию текста
             t.dirty = true;
             t.open_pending = false;
+            t.goal = None;
             set_status(t, "", false);
             refresh_preview(t);
         }
@@ -468,9 +479,9 @@ fn load_file(t: &mut Tui, path: &Path) -> Result<(), String> {
     t.path = Some(path.to_path_buf());
     t.dirty = false;
     t.open_pending = false;
-    t.ed_top = 0;
+    t.top = (0, 0);
     t.pv_top = 0;
-    t.x_off = 0;
+    t.goal = None;
     refresh_preview(t);
     Ok(())
 }
@@ -543,29 +554,15 @@ fn digits(mut n: usize) -> usize {
 
 fn clamp_scrolls(t: &mut Tui) {
     let h = pane_h(t);
-    // редактор: курсор в окне
-    if t.editor.row < t.ed_top {
-        t.ed_top = t.editor.row;
-    }
-    if t.editor.row >= t.ed_top + h {
-        t.ed_top = t.editor.row + 1 - h;
-    }
-    // горизонталь (в клетках): символ под курсором — целиком, а в конце строки
-    // — клетка правее последнего символа
-    let cw = content_w(t);
-    let line = &t.editor.lines[t.editor.row];
-    let cell = cursor_cell(line, t.editor.col);
-    let under = line
-        .chars()
-        .nth(t.editor.col)
-        .map_or(1, |c| unit_width(c, cell))
-        .max(1);
-    if cell < t.x_off {
-        t.x_off = cell;
-    }
-    if cell + under > t.x_off + cw {
-        t.x_off = cell + under - cw;
-    }
+    // правка: окно начинается с существующей экранной строки, курсор — в окне
+    t.top = anchor_top(
+        &t.editor.lines,
+        t.top,
+        t.editor.row,
+        t.editor.col,
+        h,
+        content_w(t),
+    );
     // превью: в правке — пропорционально курсору; в просмотре — ручной скролл
     let total = t.preview.len().max(1);
     let max_top = total.saturating_sub(h);
@@ -579,6 +576,255 @@ fn clamp_scrolls(t: &mut Tui) {
     } else {
         t.pv_top = t.pv_top.min(max_top);
     }
+}
+
+/* ===== Перенос строк панели правки: логическая строка → экранные ===== */
+
+/// Одна экранная строка логической строки буфера: символы [start, end) и те же
+/// границы в байтах. `cell` и `end_cell` — клетки развёртки логической строки
+/// (табы — по 4-колоночным стопкам от её начала). Пробел в месте разрыва
+/// остаётся в сегменте и может свеситься за правый край — на экран не попадает.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seg {
+    start: usize,
+    end: usize,
+    bytes: (usize, usize),
+    cell: usize,
+    end_cell: usize,
+}
+
+/// Разрезка логической строки на экранные строки не шире `width` клеток: по
+/// словам (разрыв после пробела), слово длиннее ширины режется по клеткам,
+/// широкий символ краем не разрезается. Пустая строка — один пустой сегмент.
+fn segments(line: &str, width: usize) -> Vec<Seg> {
+    let mut segs = Vec::new();
+    // начало текущего сегмента: символ, байт, клетка
+    let (mut start, mut start_b, mut start_cell) = (0, 0, 0);
+    // текущая позиция: число символов до неё и клетка
+    let (mut ch, mut cell) = (0, 0);
+    // конец последнего пробела: (символ, байт, клетка) — место разрыва по слову
+    let mut gap = (0, 0, 0);
+    for (b, c) in line.char_indices() {
+        let next = cell + unit_width(c, cell);
+        if c == ' ' || c == '\t' {
+            gap = (ch + 1, b + c.len_utf8(), next);
+        } else if next - start_cell > width && ch > start {
+            // символ не помещается: разрыв после последнего пробела ТЕКУЩЕГО
+            // сегмента; нет такого (длинное слово) — прямо перед символом.
+            // Символ открывает новый сегмент, а более поздние соседи по длинному
+            // слову режутся уже перед собой
+            let cut = if gap.1 > start_b { gap } else { (ch, b, cell) };
+            segs.push(Seg {
+                start,
+                end: cut.0,
+                bytes: (start_b, cut.1),
+                cell: start_cell,
+                end_cell: cut.2,
+            });
+            (start, start_b, start_cell) = cut;
+        }
+        ch += 1;
+        cell = next;
+    }
+    segs.push(Seg {
+        start,
+        end: ch,
+        bytes: (start_b, line.len()),
+        cell: start_cell,
+        end_cell: cell,
+    });
+    segs
+}
+
+/// Номер экранной строки, в которой показан курсор (логическая колонка `col`).
+/// Позиция на стыке сегментов — начало следующей экранной строки: у каждой
+/// позиции ровно один экран, и ни Home, ни Down с нулевой целью не перебросят
+/// курсор на ряд выше.
+fn seg_of(segs: &[Seg], col: usize) -> usize {
+    segs.iter().rposition(|s| s.start <= col).unwrap_or(0)
+}
+
+/// Логическая колонка для клетки `goal` экранной строки k: последний символ,
+/// чья клетка не правее цели. За последним символом курсор встаёт только в
+/// конце логической строки: позиция разрыва принадлежит следующей строке.
+fn col_at(line: &str, segs: &[Seg], k: usize, goal: usize) -> usize {
+    let seg = &segs[k];
+    let mut col = seg.start;
+    let mut cell = seg.cell;
+    for (n, c) in line[seg.bytes.0..seg.bytes.1].chars().enumerate() {
+        if cell - seg.cell > goal {
+            return col;
+        }
+        col = seg.start + n;
+        cell += unit_width(c, cell);
+    }
+    if k + 1 == segs.len() && cell - seg.cell <= goal {
+        col = seg.end;
+    }
+    col
+}
+
+/// Конец экранной строки (End): за последним символом логической строки, на
+/// остальных — на последнем символе сегмента (позиция разрыва — уже следующая).
+fn row_end(segs: &[Seg], k: usize) -> usize {
+    if k + 1 == segs.len() {
+        segs[k].end
+    } else {
+        segs[k].end - 1
+    }
+}
+
+/// Вертикальный шаг по экранным строкам: `steps` раз на строку вниз или вверх.
+/// `goal` — клетка курсора от начала его экранной строки, она же цель на каждой
+/// новой: через короткие строки курсор возвращается к прежнему столбцу экрана.
+/// Возвращает (логическая строка, колонка).
+fn vertical_step(
+    lines: &[String],
+    row: usize,
+    col: usize,
+    goal: usize,
+    down: bool,
+    steps: usize,
+    width: usize,
+) -> (usize, usize) {
+    let (mut row, mut col) = (row, col);
+    for _ in 0..steps {
+        let segs = segments(&lines[row], width);
+        let k = seg_of(&segs, col);
+        // следующая экранная строка; usize::MAX — последняя экранная строка
+        // логической строки
+        let (r, next) = if down {
+            if k + 1 < segs.len() {
+                (row, k + 1)
+            } else if row + 1 < lines.len() {
+                (row + 1, 0)
+            } else {
+                break;
+            }
+        } else if k > 0 {
+            (row, k - 1)
+        } else if row > 0 {
+            (row - 1, usize::MAX)
+        } else {
+            break;
+        };
+        let segs = if r == row {
+            segs
+        } else {
+            segments(&lines[r], width)
+        };
+        let k = if next == usize::MAX {
+            segs.len() - 1
+        } else {
+            next
+        };
+        row = r;
+        col = col_at(&lines[row], &segs, k, goal);
+    }
+    (row, col)
+}
+
+/// Верх окна панели правки высоты `h`, в котором курсор виден: курсор уже в
+/// окне — прежний верх (существующая экранная строка); выше окна — экранная
+/// строка курсора; ниже — строка на (h-1) экранных строк выше курсора.
+fn anchor_top(
+    lines: &[String],
+    top: (usize, usize),
+    row: usize,
+    col: usize,
+    h: usize,
+    width: usize,
+) -> (usize, usize) {
+    let top_line = top.0.min(lines.len() - 1);
+    let segs = segments(&lines[top_line], width);
+    let top = (top_line, top.1.min(segs.len() - 1));
+    // курсор выше окна
+    if row < top.0 {
+        return (row, 0);
+    }
+    if row == top.0 {
+        let k = seg_of(&segs, col);
+        if k < top.1 {
+            return (row, k);
+        }
+    }
+    // экранные строки от верха окна до курсора; h набралось раньше — курсор ниже
+    let mut n = 0usize;
+    for (li, line) in lines.iter().enumerate().skip(top.0).take(row + 1 - top.0) {
+        let owned;
+        let segs = if li == top.0 {
+            &segs
+        } else {
+            owned = segments(line, width);
+            &owned
+        };
+        let skip = if li == top.0 { top.1 } else { 0 };
+        n += if li == row {
+            seg_of(segs, col) - skip
+        } else {
+            segs.len() - skip
+        };
+        if n >= h {
+            break;
+        }
+    }
+    if n < h {
+        return top;
+    }
+    // курсор ниже окна: окно кончается его экранной строкой
+    let mut li = row;
+    let mut k = seg_of(&segments(&lines[row], width), col);
+    let mut need = h - 1;
+    while need > 0 {
+        if k > 0 {
+            let take = k.min(need);
+            k -= take;
+            need -= take;
+        } else if li > 0 {
+            li -= 1;
+            k = segments(&lines[li], width).len() - 1;
+            need -= 1;
+        } else {
+            break;
+        }
+    }
+    (li, k)
+}
+
+/// Вертикальное движение курсора по экранным строкам панели правки. Клетка
+/// цели одна на всю серию шагов (PageUp/PageDown) и держится, пока курсор не
+/// сдвинулся по горизонтали или текст не изменился.
+fn move_vertical(t: &mut Tui, down: bool, steps: usize) {
+    let cw = content_w(t);
+    let (row, col) = (t.editor.row, t.editor.col);
+    let goal = match t.goal {
+        Some(g) => g,
+        None => {
+            let segs = segments(&t.editor.lines[row], cw);
+            let g = cursor_cell(&t.editor.lines[row], col) - segs[seg_of(&segs, col)].cell;
+            t.goal = Some(g);
+            g
+        }
+    };
+    let (row, col) = vertical_step(&t.editor.lines, row, col, goal, down, steps, cw);
+    t.editor.row = row;
+    t.editor.col = col;
+}
+
+/// Начало экранной строки (Home).
+fn move_home(t: &mut Tui) {
+    let cw = content_w(t);
+    let segs = segments(&t.editor.lines[t.editor.row], cw);
+    t.editor.col = segs[seg_of(&segs, t.editor.col)].start;
+    t.goal = None;
+}
+
+/// Конец экранной строки (End).
+fn move_end(t: &mut Tui) {
+    let cw = content_w(t);
+    let segs = segments(&t.editor.lines[t.editor.row], cw);
+    t.editor.col = row_end(&segs, seg_of(&segs, t.editor.col));
+    t.goal = None;
 }
 
 /* ===== Панель редактора: от текста к клеткам терминала ===== */
@@ -604,23 +850,28 @@ fn cursor_cell(line: &str, col: usize) -> usize {
     cell
 }
 
-/// Видимая часть строки: от клетки `x_off` шириной `width`. Управляющие
-/// символы показываются обозначениями и никогда не уходят в терминал как есть
-/// (иначе файл с escape-последовательностями управлял бы экраном); широкие
-/// символы не разрезаются краем окна. Возвращает (текст, ширина в клетках).
-fn pane_slice(line: &str, x_off: usize, width: usize) -> (String, usize) {
+/// Видимая часть строки: окно шириной `width` клеток, начиная с `x_off` клеток
+/// от начала `line`; `cell0` — клетка развёртки, с которой начинается `line`
+/// (табы — по стопкам от начала логической строки, даже когда это её
+/// продолжение после переноса). Управляющие символы показываются
+/// обозначениями и никогда не уходят в терминал как есть (иначе файл с
+/// escape-последовательностями управлял бы экраном); широкие символы не
+/// разрезаются краем окна. Возвращает (текст, ширина в клетках).
+fn pane_slice(line: &str, cell0: usize, x_off: usize, width: usize) -> (String, usize) {
     let mut out = String::new();
-    let mut cell = 0;
+    // левый край окна в клетках развёртки: от начала сегмента со сдвигом x_off
+    let win = cell0 + x_off;
+    let mut cell = cell0;
     for c in line.chars() {
         let w = unit_width(c, cell);
         let end = cell + w;
-        if end > x_off {
-            if end > x_off + width {
+        if end > win {
+            if end > win + width {
                 break; // целиком не помещается
             }
-            if cell < x_off {
+            if cell < win {
                 // разрезан левым краем: добираем пробелами до его правого края
-                out.push_str(&" ".repeat(end - x_off));
+                out.push_str(&" ".repeat(end - win));
             } else if c == '\t' {
                 out.push_str(&" ".repeat(w));
             } else if c.is_control() {
@@ -912,10 +1163,70 @@ fn draw(t: &mut Tui) -> Result<(), String> {
     frame.push_str("\x1b[?25l"); // курсор спрятан на время кадра
     frame.push_str("\x1b[H");
 
+    // панель правки — экранные строки от верхней видимой, по числу строк кадра;
+    // в режиме просмотра её нет (рендер на всю ширину терминала)
+    let mut left: Vec<String> = Vec::new();
+    // (строка кадра, клетка) курсора — заполняется, когда он попал в окно
+    let mut cursor_at: Option<(usize, usize)> = None;
+    if t.mode == Mode::Edit {
+        let mut li = t.top.0;
+        while left.len() < h {
+            let Some(line) = t.editor.lines.get(li) else {
+                break;
+            };
+            let segs = segments(line, cw);
+            // (экранная строка, клетка, ширина символа) курсора — в том же
+            // проходе, что и разрезка: строка в миллион символов не
+            // сканируется дважды
+            let cur = if li == t.editor.row {
+                let cell = cursor_cell(line, t.editor.col);
+                // символ под курсором — целиком, а в конце строки — клетка
+                // правее последнего
+                let under = line
+                    .chars()
+                    .nth(t.editor.col)
+                    .map_or(1, |c| unit_width(c, cell))
+                    .max(1);
+                Some((seg_of(&segs, t.editor.col), cell, under))
+            } else {
+                None
+            };
+            let from = if li == t.top.0 { t.top.1 } else { 0 };
+            for (si, seg) in segs.iter().enumerate().skip(from) {
+                if left.len() == h {
+                    break;
+                }
+                // номер логической строки — только на её первой экранной строке
+                let mut row = if si == 0 {
+                    format!("{:>w$} ", li + 1, w = digits(t.editor.line_count()))
+                } else {
+                    " ".repeat(gutter)
+                };
+                // курсор у правого края (строка заполнила ряд или пробел свисает):
+                // этот ряд сдвигается на клетку, как раньше вся панель
+                let mut x_off = 0;
+                if let Some((k, cell, under)) = cur {
+                    if si == k {
+                        let rel = cell - seg.cell;
+                        if rel + under > cw {
+                            x_off = rel + under - cw;
+                        }
+                        cursor_at = Some((left.len(), gutter + rel - x_off));
+                    }
+                }
+                let (slice, visible) =
+                    pane_slice(&line[seg.bytes.0..seg.bytes.1], seg.cell, x_off, cw);
+                row.push_str(&slice);
+                row.push_str(&" ".repeat(cw.saturating_sub(visible)));
+                left.push(row);
+            }
+            li += 1;
+        }
+    }
+
     for r in 0..h {
         frame.push_str(&format!("\x1b[{};1H", r + 1));
         if t.mode == Mode::View {
-            // просмотр: рендер на всю ширину терминала
             if let Some(pv) = t.preview.get(t.pv_top + r) {
                 frame.push_str(pv);
             }
@@ -923,19 +1234,9 @@ fn draw(t: &mut Tui) -> Result<(), String> {
             frame.push_str("\x1b[K");
             continue;
         }
-        // гуттер + содержимое строки редактора
-        if let Some(line) = t.editor.lines.get(t.ed_top + r) {
-            let num = format!(
-                "{:>w$} ",
-                t.ed_top + r + 1,
-                w = digits(t.editor.line_count())
-            );
-            let (slice, visible) = pane_slice(line, t.x_off, cw);
-            frame.push_str(&num);
-            frame.push_str(&slice);
-            frame.push_str(&" ".repeat(cw.saturating_sub(visible)));
-        } else {
-            frame.push_str(&" ".repeat(ew));
+        match left.get(r) {
+            Some(l) => frame.push_str(l),
+            None => frame.push_str(&" ".repeat(ew)),
         }
         frame.push_str(RESET);
         // разделитель
@@ -972,15 +1273,14 @@ fn draw(t: &mut Tui) -> Result<(), String> {
         ));
     } else if t.mode == Mode::Edit {
         // в просмотре курсор спрятан: кадр уже начался с ?25l
-        let cur_screen_row = t.editor.row.saturating_sub(t.ed_top) + 1;
-        let cell = cursor_cell(&t.editor.lines[t.editor.row], t.editor.col);
-        let cur_screen_col = gutter + cell.saturating_sub(t.x_off) + 1;
-        frame.push_str(&format!(
-            "\x1b[{};{}H",
-            cur_screen_row.min(t.rows),
-            cur_screen_col.min(t.cols)
-        ));
-        frame.push_str("\x1b[?25h");
+        if let Some((r, c)) = cursor_at {
+            frame.push_str(&format!(
+                "\x1b[{};{}H",
+                (r + 1).min(t.rows),
+                (c + 1).min(t.cols)
+            ));
+            frame.push_str("\x1b[?25h");
+        }
     }
 
     io::stdout()
@@ -1013,25 +1313,177 @@ mod tests {
 
     #[test]
     fn pane_slice_by_cells() {
-        assert_eq!(pane_slice("abcdef", 0, 6), ("abcdef".into(), 6));
-        assert_eq!(pane_slice("abcdef", 2, 6), ("cdef".into(), 4));
-        assert_eq!(pane_slice("abcdef", 0, 3), ("abc".into(), 3));
+        assert_eq!(pane_slice("abcdef", 0, 0, 6), ("abcdef".into(), 6));
+        assert_eq!(pane_slice("abcdef", 0, 2, 6), ("cdef".into(), 4));
+        assert_eq!(pane_slice("abcdef", 0, 0, 3), ("abc".into(), 3));
         // широкий символ не разрезается правым краем
-        assert_eq!(pane_slice("世界人", 0, 3), ("世".into(), 2));
-        assert_eq!(pane_slice("世界人", 0, 4), ("世界".into(), 4));
+        assert_eq!(pane_slice("世界人", 0, 0, 3), ("世".into(), 2));
+        assert_eq!(pane_slice("世界人", 0, 0, 4), ("世界".into(), 4));
         // ...и левым: добирается пробелами
-        assert_eq!(pane_slice("世界人", 1, 4), (" 界".into(), 3));
-        assert_eq!(pane_slice("世界人", 2, 4), ("界人".into(), 4));
+        assert_eq!(pane_slice("世界人", 0, 1, 4), (" 界".into(), 3));
+        assert_eq!(pane_slice("世界人", 0, 2, 4), ("界人".into(), 4));
         // таб раскрывается и режется краем
-        assert_eq!(pane_slice("a\tb", 0, 6), ("a   b".into(), 5));
-        assert_eq!(pane_slice("a\tb", 2, 6), ("  b".into(), 3));
+        assert_eq!(pane_slice("a\tb", 0, 0, 6), ("a   b".into(), 5));
+        assert_eq!(pane_slice("a\tb", 0, 2, 6), ("  b".into(), 3));
+        // стопки табов — от начала логической строки: продолжение после
+        // переноса, начавшееся с 2-й клетки, держит ту же сетку
+        assert_eq!(pane_slice("z\tq", 0, 0, 5), ("z   q".into(), 5));
+        assert_eq!(pane_slice("z\tq", 2, 0, 5), ("z q".into(), 3));
+        // окно сегмента-продолжения — от ЕГО начала, а не от начала логической
+        // строки: иначе продолжение рисовалось одним символом
+        assert_eq!(
+            pane_slice("слово слово", 36, 0, 37),
+            ("слово слово".into(), 11)
+        );
+        assert_eq!(pane_slice("слово слово", 36, 6, 37), ("слово".into(), 5));
         // управляющие символы — обозначениями, не сырыми байтами
-        assert_eq!(pane_slice("a\rb", 0, 6), ("a^Mb".into(), 4));
-        assert_eq!(pane_slice("x\x1b[2J", 0, 6), ("x^[[2J".into(), 6));
-        assert_eq!(pane_slice("x\x1b[2J", 0, 5), ("x^[[2".into(), 5));
+        assert_eq!(pane_slice("a\rb", 0, 0, 6), ("a^Mb".into(), 4));
+        assert_eq!(pane_slice("x\x1b[2J", 0, 0, 6), ("x^[[2J".into(), 6));
+        assert_eq!(pane_slice("x\x1b[2J", 0, 0, 5), ("x^[[2".into(), 5));
         // объединяющий знак не занимает клетку
-        assert_eq!(pane_slice("a\u{0301}b", 0, 6), ("a\u{0301}b".into(), 2));
+        assert_eq!(pane_slice("a\u{0301}b", 0, 0, 6), ("a\u{0301}b".into(), 2));
         assert_eq!(cursor_cell("a\u{0301}b", 3), 2);
+    }
+
+    /// Разрезка в виде (начало, конец, клетка начала, клетка конца).
+    fn parts(line: &str, width: usize) -> Vec<(usize, usize, usize, usize)> {
+        segments(line, width)
+            .iter()
+            .map(|s| (s.start, s.end, s.cell, s.end_cell))
+            .collect()
+    }
+
+    /// Тексты сегментов: граница в байтах обязана совпадать с границей в символах.
+    fn pieces(line: &str, width: usize) -> Vec<String> {
+        segments(line, width)
+            .iter()
+            .map(|s| line[s.bytes.0..s.bytes.1].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn segments_wrap_by_words() {
+        // разрыв после пробела: пробел остаётся в первой экранной строке
+        assert_eq!(parts("ab cd", 4), [(0, 3, 0, 3), (3, 5, 3, 5)]);
+        assert_eq!(pieces("ab cd", 4), ["ab ", "cd"]);
+        // ряд заполнен — пробел свисает за край
+        assert_eq!(pieces("abcd ef", 4), ["abcd ", "ef"]);
+        assert_eq!(parts("abcd ef", 4), [(0, 5, 0, 5), (5, 7, 5, 7)]);
+        // слово длиннее ширины режется по клеткам
+        assert_eq!(pieces("cdefgh", 4), ["cdef", "gh"]);
+        // после разрыва по слову длинное слово режется перед символом
+        assert_eq!(pieces("ab cdefghij", 4), ["ab ", "cdef", "ghij"]);
+        // широкий символ краем не разрезается — по одному в три клетки
+        assert_eq!(pieces("世界人", 3), ["世", "界", "人"]);
+        assert_eq!(
+            parts("世界人", 3),
+            [(0, 1, 0, 2), (1, 2, 2, 4), (2, 3, 4, 6)]
+        );
+        // ровно по ширине и пустая строка — один сегмент
+        assert_eq!(parts("abcd", 4), [(0, 4, 0, 4)]);
+        assert_eq!(parts("", 4), [(0, 0, 0, 0)]);
+        // хвостовые пробелы не создают лишней строки
+        assert_eq!(pieces("abc  ", 4), ["abc  "]);
+        // таб — до стопки: «a», таб до 4-й клетки, слово уже не влезло
+        assert_eq!(pieces("a\tbcd", 4), ["a\t", "bcd"]);
+        assert_eq!(parts("a\tbcd", 4), [(0, 2, 0, 4), (2, 5, 4, 7)]);
+    }
+
+    #[test]
+    fn cursor_row_at_wrap_points() {
+        // позиция разрыва — начало следующей экранной строки, даже когда в
+        // предыдущей осталась свободная клетка: у позиции один экран, и Home
+        // не перебрасывает курсор на ряд выше
+        assert_eq!(seg_of(&segments("ab cd", 4), 3), 1);
+        assert_eq!(seg_of(&segments("cdefgh", 4), 4), 1);
+        // свисающий пробел — ещё в первой экранной строке
+        assert_eq!(seg_of(&segments("abcd ef", 4), 4), 0);
+        assert_eq!(seg_of(&segments("abcd ef", 4), 5), 1);
+    }
+
+    #[test]
+    fn home_and_end_follow_screen_rows() {
+        // «ab » | «cd»: Home/End — края ЭКРАННОЙ строки, а не логической:
+        // End — на хвостовом пробеле, Home второй строки — на «c»
+        let s = segments("ab cd", 4);
+        assert_eq!(row_end(&s, 0), 2);
+        assert_eq!(row_end(&s, 1), 5);
+        assert_eq!(s[seg_of(&s, 3)].start, 3);
+        // заполненный ряд: End — на последнем символе (клетки правее нет),
+        // Home второй экранной строки — на «g»
+        let s = segments("cdefgh", 4);
+        assert_eq!(row_end(&s, 0), 3);
+        assert_eq!(row_end(&s, 1), 6);
+        assert_eq!(s[seg_of(&s, 4)].start, 4);
+        // свисающий пробел: End — на нём, курсор виден правее последней буквы
+        let s = segments("abcd ef", 4);
+        assert_eq!(row_end(&s, 0), 4);
+    }
+
+    #[test]
+    fn vertical_moves_follow_screen_rows() {
+        // «aa bb cc» в 4 клетки — «aa » | «bb » | «cc»; затем короткая «x»
+        let lines: Vec<String> = ["aa bb cc", "x"].iter().map(|s| s.to_string()).collect();
+        let step = |p: (usize, usize), goal, down, steps| {
+            vertical_step(&lines, p.0, p.1, goal, down, steps, 4)
+        };
+        // цель 3 (край ряда): каждая экранная строка по очереди; в середине
+        // логической строки курсор останавливается на последнем символе ряда
+        // (хвостовом пробеле) — позиция разрыва принадлежит следующей строке
+        assert_eq!(step((0, 0), 3, true, 1), (0, 5));
+        assert_eq!(step((0, 5), 3, true, 1), (0, 8));
+        assert_eq!(step((0, 8), 3, true, 1), (1, 1));
+        assert_eq!(
+            step((1, 1), 3, true, 1),
+            (1, 1),
+            "за последней строкой — на месте"
+        );
+        assert_eq!(step((1, 1), 3, false, 1), (0, 8));
+        assert_eq!(step((0, 8), 3, false, 1), (0, 5));
+        assert_eq!(step((0, 5), 3, false, 1), (0, 2));
+        assert_eq!(
+            step((0, 2), 3, false, 1),
+            (0, 2),
+            "над первой строкой — на месте"
+        );
+        // цель 1: второй символ каждой экранной строки
+        assert_eq!(step((0, 0), 1, true, 1), (0, 4));
+        assert_eq!(step((0, 4), 1, true, 1), (0, 7));
+        // серия шагов — одна цель на всю серию (PageDown)
+        assert_eq!(step((0, 0), 1, true, 3), (1, 1));
+    }
+
+    #[test]
+    fn goal_cell_survives_short_rows() {
+        // цель-клетка переживает короткие строки: курсор возвращается
+        // к прежнему столбцу ЭКРАНА
+        let lines: Vec<String> = ["aaaa", "x", "bbbb"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let p = vertical_step(&lines, 0, 1, 1, true, 2, 10);
+        assert_eq!(p, (2, 1));
+        let p = vertical_step(&lines, 0, 3, 3, true, 2, 10);
+        assert_eq!(p, (2, 3));
+    }
+
+    #[test]
+    fn top_anchor_keeps_cursor_visible() {
+        // «aa bb cc» в 4 клетки — три экранные строки
+        let lines: Vec<String> = ["one", "aa bb cc", "two"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // курсор в окне высоты 3 — верх не движется
+        assert_eq!(anchor_top(&lines, (0, 0), 1, 5, 3, 4), (0, 0));
+        // ниже окна: окно кончается экранной строкой курсора
+        assert_eq!(anchor_top(&lines, (0, 0), 1, 8, 3, 4), (1, 0));
+        assert_eq!(anchor_top(&lines, (0, 0), 2, 0, 3, 4), (1, 1));
+        // выше окна: окно начинается с экранной строки курсора
+        assert_eq!(anchor_top(&lines, (1, 2), 0, 1, 3, 4), (0, 0));
+        assert_eq!(anchor_top(&lines, (1, 2), 1, 0, 3, 4), (1, 0));
+        // верх указывал на сегмент, которого больше нет (строка стала короче)
+        assert_eq!(anchor_top(&lines, (0, 5), 0, 0, 3, 4), (0, 0));
     }
 
     #[test]
