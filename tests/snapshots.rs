@@ -1,4 +1,4 @@
-//! Снапшот-тесты ANSI-рендера: фикстуры × четыре профиля цвета.
+//! Снапшот-тесты ANSI-рендера: фикстуры × пять профилей цвета.
 //! Золотые файлы перегенерируются scripts/make-snapshots.sh после
 //! осознанного изменения стилей (палитра — константы в src/ansi.rs).
 
@@ -17,8 +17,9 @@ fn opts_for(profile: Profile) -> RenderOpts {
     }
 }
 
-fn profiles() -> [(&'static str, Profile); 4] {
+fn profiles() -> [(&'static str, Profile); 5] {
     [
+        ("text", Profile::Text),
         ("plain", Profile::Plain),
         ("c16", Profile::C16),
         ("c256", Profile::C256),
@@ -53,6 +54,8 @@ fn color_detection_rules() {
     assert_eq!(ColorMode::Never.detect(false), Profile::Plain);
     assert_eq!(ColorMode::Always.detect(false), Profile::TrueColor);
     assert_eq!(ColorMode::C16.detect(false), Profile::C16);
+    // текстовый профиль — без ANSI вообще, независимо от терминала
+    assert_eq!(ColorMode::Text.detect(true), Profile::Text);
     // NO_COLOR respected
     std::env::set_var("NO_COLOR", "1");
     assert_eq!(ColorMode::Auto.detect(true), Profile::Plain);
@@ -83,6 +86,52 @@ fn all_652_examples_render_ansi_without_panic() {
             let _ = render(&html, &opts_for(profile));
         }
     }
+}
+
+/// Инвариант текстового профиля (вывод для встроенного просмотрщика mc):
+/// ни одного escape-байта — на всём spec-наборе, с переносами и без.
+#[test]
+fn text_profile_never_emits_escapes() {
+    let spec = parse_examples(include_str!("commonmark-spec.json")).expect("spec json");
+    for ex in &spec {
+        let html = md2ansi::parse_markdown(&ex.md);
+        for wrap in [true, false] {
+            let mut opts = opts_for(Profile::Text);
+            opts.wrap = wrap;
+            let out = render(&html, &opts);
+            assert!(
+                !out.contains('\x1b'),
+                "escape в текстовом профиле, пример {} (wrap={wrap}): {:?}",
+                ex.n,
+                &out[..out.len().min(120)]
+            );
+        }
+    }
+}
+
+/// Границы стилей не разрывают слово и не вставляют пробелы.
+#[test]
+fn style_boundaries_do_not_split_words() {
+    let html = md2ansi::parse_markdown(
+        "Это **жирный**, `код`; a`b`c и [see the docs](http://x.y) ([см. **это**](http://z)).\n",
+    );
+    let opts = RenderOpts {
+        width: 100,
+        ..opts_for(Profile::Text)
+    };
+    assert_eq!(
+        render(&html, &opts),
+        "Это жирный, код; abc и see the docs <http://x.y> (см. это <http://z>).\n"
+    );
+    // подсказка адреса — единственное место слова, где возможен перенос
+    let narrow = RenderOpts {
+        width: 40,
+        ..opts_for(Profile::Text)
+    };
+    assert_eq!(
+        render(&html, &narrow),
+        "Это жирный, код; abc и see the docs\n<http://x.y> (см. это <http://z>).\n"
+    );
 }
 
 /// Тесты переносов и таблиц на уровне рендера.

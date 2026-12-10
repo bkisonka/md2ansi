@@ -1,4 +1,4 @@
-Строка с [93mкодом[0m , [4;94mhttps://auto.link[0m и [4;94mmail@example.com[0m .
+Строка с [93mкодом[0m, [4;94mhttps://auto.link[0m и [4;94mmail@example.com[0m.
 
 [95m[img:[0m [95mкартинка][0m
 
@@ -7,11 +7,11 @@
     [90mкод с отступа[0m
 
 Ссылка [4;94mдлинная[0m
-[2m (https://example.com/very/long/url/that/needs/wrapping)[0m в
+[2m(https://example.com/very/long/url/that/needs/wrapping)[0m в
 тексте.
 
-    [90mfunction greet(name) {[0m
-    [90m  // приветствие[0m
-    [90m  const msg = "Привет, " + name;[0m
-    [90m  return msg.length > 0;[0m
+    [1;95mfunction[90m greet(name) {[0m
+    [90m  [3;90m// приветствие[0m
+    [90m  [1;95mconst[90m msg = [92m"Привет, "[90m + name;[0m
+    [90m  [1;95mreturn[90m msg.length > [96m0[90m;[0m
     [90m}[0m

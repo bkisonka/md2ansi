@@ -37,6 +37,9 @@ pub struct Attrs {
     pub start: Option<u64>,
     /// язык из class="language-X"
     pub lang: Option<String>,
+    /// `<li>` и сразу перевод строки: тело пункта начинается с блока — так
+    /// парсер печатает пункты loose-списка и пункты, начатые с блока
+    pub block_start: bool,
 }
 
 #[derive(Debug)]
@@ -198,9 +201,8 @@ pub fn tokenize(html: &str) -> Vec<Ev> {
                 out.push(Ev::Text(unescape(&html[i..])));
                 break;
             };
-            if let Some((tag, nlen)) = tag_name(&html[i + 2..]) {
+            if let Some((tag, _)) = tag_name(&html[i + 2..]) {
                 out.push(Ev::End(tag));
-                let _ = nlen;
             } else {
                 out.push(Ev::Text(unescape(&html[i..i + gt + 1])));
             }
@@ -232,7 +234,10 @@ pub fn tokenize(html: &str) -> Vec<Ev> {
                 out.push(Ev::Text(unescape(&html[i..])));
                 break;
             }
-            let attrs = parse_attrs(&html[i + 1 + nlen..j]);
+            let mut attrs = parse_attrs(&html[i + 1 + nlen..j]);
+            if tag == Tag::Li && b.get(j + 1) == Some(&b'\n') {
+                attrs.block_start = true;
+            }
             out.push(Ev::Start(tag, attrs));
             // <br />, <hr />, <img … /> — самозакрытые: пара Start/End сразу
             if self_closing {
@@ -250,9 +255,7 @@ pub fn tokenize(html: &str) -> Vec<Ev> {
 
 /// Разбор <pre><code …>…</code></pre>; возвращает (событие, следующий индекс).
 fn parse_code_block(html: &str, start: usize) -> (Option<Ev>, usize) {
-    let b = html.as_bytes();
-    let mut i = start + 4; // после "<pre"
-                           // '>'
+    let mut i = start + 4; // после "<pre" ждём '>'
     let Some(gt) = html[i..].find('>') else {
         return (None, start);
     };
@@ -273,7 +276,6 @@ fn parse_code_block(html: &str, start: usize) -> (Option<Ev>, usize) {
     };
     let text = unescape(&html[i..i + close]);
     let next = i + close + "</code></pre>".len();
-    let _ = b;
     (
         Some(Ev::CodeBlock {
             lang: attrs.lang,
@@ -345,5 +347,22 @@ mod tests {
             Ev::Start(Tag::Td, a) => assert_eq!(a.align.as_deref(), Some("right")),
             e => panic!("{e:?}"),
         }
+    }
+
+    #[test]
+    fn li_block_start() {
+        let evs = tokenize("<ul>\n<li>один</li>\n<li>\n<p>a</p>\n</li>\n</ul>\n");
+        let starts: Vec<bool> = evs
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Start(Tag::Li, a) => Some(a.block_start),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![false, true],
+            "tight-пункт и пункт, начатый с блока"
+        );
     }
 }

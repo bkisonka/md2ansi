@@ -1,4 +1,4 @@
-Строка с кодом , [4mhttps://auto.link[0m и [4mmail@example.com[0m .
+Строка с кодом, [4mhttps://auto.link[0m и [4mmail@example.com[0m.
 
 [img: картинка]
 
@@ -7,11 +7,11 @@
     код с отступа
 
 Ссылка [4mдлинная[0m
- <https://example.com/very/long/url/that/needs/wrapping> в
+<https://example.com/very/long/url/that/needs/wrapping> в
 тексте.
 
-    function greet(name) {
-      // приветствие
-      const msg = "Привет, " + name;
-      return msg.length > 0;
+    [1mfunction[0m greet(name) {
+      [3m// приветствие[0m
+      [1mconst[0m msg = "Привет, " + name;
+      [1mreturn[0m msg.length > 0;
     }

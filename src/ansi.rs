@@ -1,12 +1,17 @@
 //! ANSI-профили и стили (md2ansi): детекция возможностей терминала и
 //! SGR-последовательности. Три цветовые ступени с деградацией:
-//! truecolor → 256 → 16 (+bold-bright трюк не нужен: яркие 90–97).
+//! truecolor → 256 → 16 (+bold-bright трюк не нужен: яркие 90–97),
+//! ниже — Plain (без цвета) и Text (без ANSI вообще).
 //! Значения палитры — константы, легко перенастроить.
 
 /// Цветовой профиль терминала.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
-    /// без ANSI-цветов (и почти без атрибутов)
+    /// без ANSI вообще: ни цвета, ни атрибутов. Для потребителей, которые
+    /// показывают escape-последовательности как текст (встроенный
+    /// просмотрщик mc), и для пайпов, где нужен чистый текст
+    Text,
+    /// без ANSI-цветов; атрибуты (жирный, курсив, подчёркивание) остаются
     Plain,
     /// базовые 16 цветов
     C16,
@@ -16,12 +21,20 @@ pub enum Profile {
     TrueColor,
 }
 
+impl Profile {
+    /// Текстовые профили: без цвета — цитаты «> », маркеры «- », рамки без SGR.
+    pub fn is_plain(self) -> bool {
+        matches!(self, Self::Text | Self::Plain)
+    }
+}
+
 /// Режим из --color: auto детектирует по окружению.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ColorMode {
     Auto,
     Always,
     Never,
+    Text,
     TrueColor,
     C256,
     C16,
@@ -33,6 +46,7 @@ impl ColorMode {
             "auto" => Some(Self::Auto),
             "always" => Some(Self::Always),
             "never" => Some(Self::Never),
+            "text" => Some(Self::Text),
             "truecolor" | "24bit" => Some(Self::TrueColor),
             "256" => Some(Self::C256),
             "16" => Some(Self::C16),
@@ -45,6 +59,7 @@ impl ColorMode {
         match self {
             Self::Always => return Profile::TrueColor,
             Self::Never => return Profile::Plain,
+            Self::Text => return Profile::Text,
             Self::TrueColor => return Profile::TrueColor,
             Self::C256 => return Profile::C256,
             Self::C16 => return Profile::C16,
@@ -99,8 +114,12 @@ pub struct ColorSpec {
 
 pub const RESET: &str = "\x1b[0m";
 
-/// SGR-открыватель стиля под профиль (без RESET).
+/// SGR-открыватель стиля под профиль (без RESET). В текстовом профиле —
+/// всегда пусто: вывод не должен содержать ни одного escape-байта.
 pub fn sgr_open(style: &Style, profile: Profile) -> String {
+    if profile == Profile::Text {
+        return String::new();
+    }
     let mut parts: Vec<String> = Vec::new();
     if style.bold {
         parts.push("1".into());
@@ -122,7 +141,7 @@ pub fn sgr_open(style: &Style, profile: Profile) -> String {
             Profile::TrueColor => parts.push(format!("38;2;{};{};{}", c.rgb.0, c.rgb.1, c.rgb.2)),
             Profile::C256 => parts.push(format!("38;5;{}", c.c256)),
             Profile::C16 => parts.push(c.c16.to_string()),
-            Profile::Plain => {}
+            Profile::Text | Profile::Plain => {}
         }
     }
     if parts.is_empty() {

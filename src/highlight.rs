@@ -1,7 +1,8 @@
 //! Подсветка синтаксиса кодовых блоков: ключевые слова, строки,
 //! комментарии, числа. Ноль крейтов — ручной сканер по символам с состоянием
 //! блочных комментариев между строками. Для неизвестных языков — «универсальный»
-//! режим (// и # комментарии, кавычки, числа); lang=None — без подсветки.
+//! режим (// и # комментарии, кавычки, числа); блок без языка не подсвечивается:
+//! угадывать язык по тексту — плодить ложные срабатывания.
 
 use crate::ansi::Style;
 
@@ -17,12 +18,11 @@ pub enum Lang {
     Generic,
 }
 
-pub fn lang_of(info: Option<&str>) -> Lang {
-    let Some(info) = info else {
-        return Lang::Generic;
-    };
+/// Язык блока по info-строке забора: None — язык не указан.
+pub fn lang_of(info: Option<&str>) -> Option<Lang> {
+    let info = info?;
     let first = info.split([' ', '\t']).next().unwrap_or("").to_lowercase();
-    match first.as_str() {
+    Some(match first.as_str() {
         "rust" | "rs" => Lang::Rust,
         "js" | "javascript" | "ts" | "typescript" | "jsx" | "tsx" => Lang::Js,
         "python" | "py" | "python3" => Lang::Python,
@@ -31,7 +31,7 @@ pub fn lang_of(info: Option<&str>) -> Lang {
         "c" | "cpp" | "c++" | "h" | "hpp" => Lang::C,
         "json" => Lang::Json,
         _ => Lang::Generic,
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +281,14 @@ impl Highlighter {
                 self.in_block_comment = true;
                 continue; // блок обработается на следующей итерации
             }
-            // строки: "…" и '…' с \-экранированием (в shell и «'» и «"» равноправны)
+            // строки: "…" и '…' с \-экранированием (в shell и «'» и «"» равноправны).
+            // В универсальном режиме апостроф внутри слова (don't, d'article) —
+            // не открывающая кавычка: язык неизвестен, и текст может оказаться прозой
+            if chars[i] == '\'' && self.lang == Lang::Generic && i > 0 && is_word(&chars[i - 1]) {
+                plain.push(chars[i]);
+                i += 1;
+                continue;
+            }
             if matches!(chars[i], '"' | '\'') && self.lang != Lang::Json || chars[i] == '"' {
                 let quote = chars[i];
                 push(&plain, Tok::Plain, &mut out);
@@ -444,12 +451,30 @@ mod tests {
 
     #[test]
     fn lang_detection() {
-        assert_eq!(lang_of(Some("rust")), Lang::Rust);
-        assert_eq!(lang_of(Some("ts")), Lang::Js);
-        assert_eq!(lang_of(Some("python3")), Lang::Python);
-        assert_eq!(lang_of(Some("bash")), Lang::Shell);
-        assert_eq!(lang_of(Some("c++")), Lang::C);
-        assert_eq!(lang_of(Some("мысль")), Lang::Generic);
-        assert_eq!(lang_of(None), Lang::Generic);
+        assert_eq!(lang_of(Some("rust")), Some(Lang::Rust));
+        assert_eq!(lang_of(Some("ts")), Some(Lang::Js));
+        assert_eq!(lang_of(Some("python3")), Some(Lang::Python));
+        assert_eq!(lang_of(Some("bash")), Some(Lang::Shell));
+        assert_eq!(lang_of(Some("c++")), Some(Lang::C));
+        assert_eq!(lang_of(Some("мысль")), Some(Lang::Generic));
+        assert_eq!(lang_of(None), None, "без языка блок не подсвечивается");
+    }
+
+    #[test]
+    fn generic_apostrophe_is_not_a_quote() {
+        let mut b = false;
+        let out = kinds("it isn't \"quoted\" text", Lang::Generic, &mut b);
+        assert!(
+            out.iter().any(|(s, t)| s == "\"quoted\"" && *t == Tok::Str),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .all(|(s, t)| *t != Tok::Str || s.starts_with('"')),
+            "апостроф не открывает строку: {out:?}"
+        );
+        // в известном языке апостроф — обычная кавычка языка
+        let out = kinds("s = 'x'", Lang::Python, &mut b);
+        assert!(out.iter().any(|(s, t)| s == "'x'" && *t == Tok::Str));
     }
 }

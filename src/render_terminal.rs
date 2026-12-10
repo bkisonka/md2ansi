@@ -3,8 +3,9 @@
 //! фаза 2 рендерит с учётом профиля цвета, OSC 8 и ширины.
 
 use crate::ansi::{osc8_open, sgr_open, Profile, Style, OSC8_CLOSE, RESET};
+use crate::highlight::{self, Highlighter};
 use crate::html_events::{tokenize, Ev, Tag};
-use crate::width::str_width;
+use crate::width::{char_width, str_width};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Align {
@@ -27,11 +28,12 @@ struct Run {
     text: String,
     st: Style,
     link: Option<String>,
+    /// последнее слово ссылки: подсказка адреса приклеивается сюда — одна на ссылку
+    link_end: bool,
     /// жёсткий перенос (<br />)
     br: bool,
 }
 
-#[allow(dead_code)] // lang — задел под бейдж языка в блоке кода
 enum Block {
     Head(u8, Vec<Run>),
     Para(Vec<Run>),
@@ -43,7 +45,7 @@ enum Block {
     List {
         ordered: bool,
         start: u64,
-        items: Vec<Vec<Block>>,
+        items: Vec<ListItem>,
     },
     Table {
         aligns: Vec<Align>,
@@ -53,16 +55,26 @@ enum Block {
     Rule,
 }
 
+struct ListItem {
+    blocks: Vec<Block>,
+    /// пункт loose-списка (в источнике между пунктами пустые строки)
+    loose: bool,
+}
+
 /* ===== Фаза 1: события → блоки ===== */
 
 enum Frame {
     Root(Vec<Block>),
     Quote(Vec<Block>),
-    Li(Vec<Block>),
+    Li {
+        blocks: Vec<Block>,
+        /// «<li>» + перевод строки: тело пункта начинается с блока
+        block_start: bool,
+    },
     List {
         ordered: bool,
         start: u64,
-        items: Vec<Vec<Block>>,
+        items: Vec<ListItem>,
     },
 }
 
@@ -99,6 +111,7 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 text: String::new(),
                 st,
                 link: link_stack.last().cloned(),
+                link_end: false,
                 br: false,
             }
         }};
@@ -115,6 +128,9 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 {
                     continue;
                 }
+                // таб в бегущем тексте — обычный пробел (сырой таб в выводе
+                // рвал бы расчёт ширины; в кодовых блоках он раскрывается при рендере)
+                let t = &t.replace('\t', " ");
                 let mut base = cur_runs!();
                 if !t.trim().is_empty() || !pending.is_empty() {
                     // мягкий перенос внутри абзаца — просто текст с \n
@@ -155,7 +171,10 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 Tag::P | Tag::H(_) | Tag::Th | Tag::Td => {}
                 Tag::Li => {
                     flush_pending_para(&mut pending, &mut stack);
-                    stack.push(Frame::Li(Vec::new()));
+                    stack.push(Frame::Li {
+                        blocks: Vec::new(),
+                        block_start: attrs.block_start,
+                    });
                 }
                 Tag::Blockquote => {
                     flush_pending_para(&mut pending, &mut stack);
@@ -206,6 +225,12 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 Tag::A => {
                     style_stack.pop();
                     link_stack.pop();
+                    // подсказку адреса получает последнее слово ссылки
+                    if let Some(last) = pending.last_mut() {
+                        if last.link.is_some() {
+                            last.link_end = true;
+                        }
+                    }
                 }
                 Tag::P => {
                     let runs = std::mem::take(&mut pending);
@@ -221,13 +246,20 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                     }
                 }
                 Tag::Li => {
-                    if let Some(Frame::Li(blocks)) = stack.pop() {
-                        let mut blocks = blocks;
+                    if let Some(Frame::Li {
+                        mut blocks,
+                        block_start,
+                    }) = stack.pop()
+                    {
+                        // loose-список узнаётся по «<li>» + перевод перед абзацем:
+                        // tight-пункт абзацем не начинается. У пункта, начатого
+                        // с блока (список, код), перевод есть и в tight-списке
+                        let loose = block_start && matches!(blocks.first(), Some(Block::Para(_)));
                         if !pending.is_empty() {
                             blocks.push(Block::Para(std::mem::take(&mut pending)));
                         }
                         if let Some(Frame::List { items, .. }) = stack.last_mut() {
-                            items.push(blocks);
+                            items.push(ListItem { blocks, loose });
                         }
                     }
                 }
@@ -325,14 +357,18 @@ fn merge_style(base: Style, over: Style) -> Style {
 
 fn push_block(stack: &mut [Frame], b: Block) {
     for f in stack.iter_mut().rev() {
-        if let Frame::Root(blocks) | Frame::Quote(blocks) | Frame::Li(blocks) = f {
-            blocks.push(b);
-            return;
+        match f {
+            Frame::Root(blocks) | Frame::Quote(blocks) => {
+                blocks.push(b);
+                return;
+            }
+            Frame::Li { blocks, .. } => {
+                blocks.push(b);
+                return;
+            }
+            // Frame::List пропускаем — блок уходит в ближайший контейнер-приёмник
+            Frame::List { .. } => {}
         }
-        // Frame::List пропускаем — блок уходит в ближайший контейнер-приёмник
-        let Frame::List { .. } = f else {
-            unreachable!()
-        };
     }
 }
 
@@ -376,9 +412,40 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                 3 => Style::h3(),
                 _ => Style::h_low(),
             };
-            let lines = wrap_runs(runs, opts, width_of(opts, indent));
-            for l in lines {
-                emit_line(out, &l, merge_style(base, st), opts, indent);
+            // без атрибутов заголовок не отличить от абзаца: уровни 1–2 получают
+            // подчёркивание (как в plain-тексте), 3–6 — решётки своего уровня
+            let text = opts.profile == Profile::Text;
+            let mut decorated;
+            let runs = if text && *lvl >= 3 {
+                decorated = Vec::with_capacity(runs.len() + 1);
+                decorated.push(Run {
+                    text: format!("{} ", "#".repeat(*lvl as usize)),
+                    st: Style::default(),
+                    link: None,
+                    link_end: false,
+                    br: false,
+                });
+                decorated.extend_from_slice(runs);
+                &decorated
+            } else {
+                runs
+            };
+            let width = width_of(opts, indent);
+            let lines = wrap_runs(runs, opts, width);
+            for l in &lines {
+                emit_line(out, l, merge_style(base, st), opts, indent);
+            }
+            if text && *lvl <= 2 {
+                let w = lines
+                    .iter()
+                    .map(|l| l.iter().map(|r| str_width(&r.text)).sum::<usize>())
+                    .max()
+                    .unwrap_or(0)
+                    .min(width);
+                out.push_str(&" ".repeat(indent));
+                let bar = if *lvl == 1 { '=' } else { '-' };
+                out.push_str(&bar.to_string().repeat(w));
+                out.push('\n');
             }
         }
         Block::Para(runs) => {
@@ -387,20 +454,37 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                 emit_line(out, &l, base, opts, indent);
             }
         }
-        Block::Code { text, .. } => {
-            // код не переносится никогда
+        Block::Code { lang, text } => {
+            // код не переносится никогда; табы раскрываются до 4-колоночных стопов
+            // (как их понимает парсер), чтобы раскладка не зависела от настроек
+            // терминала или просмотрщика
+            let st = merge_style(base, Style::code_block());
+            let mut highlighter = highlight::lang_of(lang.as_deref()).map(Highlighter::new);
             for l in text.strip_suffix('\n').unwrap_or(text).split('\n') {
-                push_styled(
-                    out,
-                    l,
-                    &merge_style(base, Style::code_block()),
-                    opts,
-                    indent + 4,
-                );
-            }
-            if text.strip_suffix('\n').unwrap_or(text).is_empty() {
-                // пустой блок кода — одна пустая строка с отступом
-                push_styled(out, "", &Style::code_block(), opts, indent + 4);
+                let expanded = expand_tabs(l);
+                if expanded.is_empty() {
+                    out.push('\n'); // пустая строка — без отступа и без SGR
+                    continue;
+                }
+                out.push_str(&" ".repeat(indent + 4));
+                match &mut highlighter {
+                    Some(h) => {
+                        let runs: Vec<Run> = h
+                            .highlight_line(&expanded)
+                            .into_iter()
+                            .map(|(seg, tok)| Run {
+                                text: seg,
+                                st: highlight::style_of(tok),
+                                link: None,
+                                link_end: false,
+                                br: false,
+                            })
+                            .collect();
+                        emit_line_into(out, &runs, st, opts);
+                    }
+                    None => push_text(out, &expanded, &st, opts),
+                }
+                out.push('\n');
             }
         }
         Block::Quote(blocks) => {
@@ -417,19 +501,15 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                 0,
                 &mut buf,
             );
-            let prefix = if opts.profile == Profile::Plain {
-                "> "
-            } else {
-                "│ "
-            };
+            let plain = opts.profile.is_plain();
             for line in buf.lines() {
-                if opts.profile == Profile::Plain {
+                if plain {
                     out.push_str(&" ".repeat(indent));
                     out.push_str("> ");
                 } else {
                     out.push_str(&" ".repeat(indent));
                     out.push_str(&sgr_open(&Style::border(), opts.profile));
-                    out.push_str(prefix);
+                    out.push_str("│ ");
                     out.push_str(RESET);
                 }
                 out.push_str(line);
@@ -441,34 +521,34 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
             start,
             items,
         } => {
-            let loose = items.iter().any(|it| {
-                it.iter()
-                    .filter(|b| matches!(b, Block::Para(_) | Block::Head(..)))
-                    .count()
-                    > 1
-            });
+            // loose-список: между пунктами — пустая строка, как в источнике
+            let loose = items.iter().any(|it| it.loose);
             for (idx, it) in items.iter().enumerate() {
                 let num = *start + idx as u64;
                 let marker = if *ordered {
                     format!("{num}. ")
-                } else if opts.profile == Profile::Plain {
+                } else if opts.profile.is_plain() {
                     "- ".to_string()
                 } else {
                     "• ".to_string()
                 };
                 let mw = str_width(&marker);
-                let mut marker_line = String::new();
-                marker_line.push_str(&" ".repeat(indent));
-                marker_line.push_str(&sgr_open(&Style::marker(), opts.profile));
-                marker_line.push_str(&marker);
-                marker_line.push_str(RESET);
+                let marker_sgr = sgr_open(&Style::marker(), opts.profile);
+                let mut marker_line = " ".repeat(indent);
+                if marker_sgr.is_empty() {
+                    // текстовые профили: ни открывателя, ни RESET
+                    marker_line.push_str(&marker);
+                } else {
+                    marker_line.push_str(&marker_sgr);
+                    marker_line.push_str(&marker);
+                    marker_line.push_str(RESET);
+                }
                 // первый абзац — сразу после маркера; блоки внутри пункта
                 // разделяются переводом строки, последний — без него
-                let mut first_inline = true;
-                let last_idx = it.len().saturating_sub(1);
-                for (bi, blk) in it.iter().enumerate() {
+                let last_idx = it.blocks.len().saturating_sub(1);
+                for (bi, blk) in it.blocks.iter().enumerate() {
                     match blk {
-                        Block::Para(runs) if first_inline && bi == 0 => {
+                        Block::Para(runs) if bi == 0 => {
                             let cont = indent + mw;
                             let lines = wrap_runs(runs, opts, width_of(opts, cont));
                             let mut ml = marker_line.clone();
@@ -482,9 +562,14 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                                 out.push_str(&render_line_seg(l, opts, base));
                                 out.push('\n');
                             }
-                            first_inline = false;
                         }
                         _ => {
+                            // пункт, начатый с блока (вложенный список, код…):
+                            // маркер — отдельной строкой, иначе он теряется
+                            if bi == 0 {
+                                out.push_str(&marker_line);
+                                out.push('\n');
+                            }
                             render_block(blk, opts, base, indent + mw, out);
                             if bi < last_idx {
                                 out.push('\n');
@@ -492,7 +577,7 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                         }
                     }
                 }
-                if loose && !std::ptr::eq(it, items.last().unwrap()) {
+                if loose && idx + 1 < items.len() {
                     out.push('\n');
                 }
             }
@@ -532,7 +617,7 @@ fn render_table(
         })
         .collect();
     // уместить в ширину: сжимаем самые широкие колонки
-    let avail = width_of(opts, indent).saturating_sub(if opts.profile == Profile::Plain {
+    let avail = width_of(opts, indent).saturating_sub(if opts.profile.is_plain() {
         2 * (ncols - 1)
     } else {
         2 * ncols + 1
@@ -548,7 +633,7 @@ fn render_table(
         }
         widths[mi] -= 1;
     }
-    let boxy = opts.profile != Profile::Plain;
+    let boxy = !opts.profile.is_plain();
     let border = Style::border();
     let border_sgr = sgr_open(&border, opts.profile);
 
@@ -636,7 +721,7 @@ fn emit_box_row(
     let ncols = widths.len();
     let height = cells.iter().map(|c| c.len()).max().unwrap_or(1);
     let border_sgr = sgr_open(&Style::border(), opts.profile);
-    let plain = opts.profile == Profile::Plain;
+    let plain = opts.profile.is_plain();
     for li in 0..height {
         out.push_str(&" ".repeat(indent));
         if !plain {
@@ -700,6 +785,12 @@ fn width_of(opts: &RenderOpts, indent: usize) -> usize {
 /// Стилизованная строка с отступом + RESET в конце.
 fn push_styled(out: &mut String, text: &str, st: &Style, opts: &RenderOpts, indent: usize) {
     out.push_str(&" ".repeat(indent));
+    push_text(out, text, st, opts);
+    out.push('\n');
+}
+
+/// Стилизованный текст + RESET в конце (без отступа и без '\n').
+fn push_text(out: &mut String, text: &str, st: &Style, opts: &RenderOpts) {
     let sgr = sgr_open(st, opts.profile);
     if !sgr.is_empty() {
         out.push_str(&sgr);
@@ -708,7 +799,27 @@ fn push_styled(out: &mut String, text: &str, st: &Style, opts: &RenderOpts, inde
     } else {
         out.push_str(text);
     }
-    out.push('\n');
+}
+
+/// Табы до 4-колоночных стопов от начала строки: код печатается с отступом,
+/// кратным 4, так что его стопы совпадают с таб-стопками парсера.
+fn expand_tabs(line: &str) -> String {
+    if !line.contains('\t') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let n = 4 - col % 4;
+            out.push_str(&" ".repeat(n));
+            col += n;
+        } else {
+            col += crate::width::char_width(ch);
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Одна строка из атомов с минимальной сменой SGR; возвращает строку ANSI
@@ -765,47 +876,125 @@ fn emit_line_into(out: &mut String, atoms: &[Run], base: Style, opts: &RenderOpt
 }
 
 /// Разбивка инлайнов на строки по ширине: слова, жёсткие переносы,
-/// жёсткий разрыв сверхдлинных слов.
+/// жёсткий разрыв сверхдлинных слов. Слово — текст между пробелами: границы
+/// стилей (курсив, код, ссылка) слово не разрывают, иначе «**жирный**,»
+/// печатался бы с пробелом перед запятой, а «a`b`c» — с пробелами внутри.
 fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
-    // атомы: слова (без пробелов) с клеем для ссылочных хвостов
     enum Tok {
-        Word {
-            text: String,
-            st: Style,
-            link: Option<String>,
-        },
+        /// слово: одна или несколько стилевых частей без пробелов между ними
+        Word(Vec<Run>),
         Br,
     }
+
+    /// Дописать в слово накопленную часть прогона `r`; `last` — конец прогона.
+    fn piece(word: &mut Vec<Run>, curw: &mut String, r: &Run, last: bool) {
+        if !curw.is_empty() {
+            word.push(Run {
+                text: std::mem::take(curw),
+                st: r.st,
+                link: r.link.clone(),
+                link_end: r.link_end && last,
+                br: false,
+            });
+        }
+    }
+
     let mut toks: Vec<Tok> = Vec::new();
+    let mut word: Vec<Run> = Vec::new();
+    let mut curw = String::new();
     for r in runs {
         if r.br {
+            piece(&mut word, &mut curw, r, false);
+            if !word.is_empty() {
+                toks.push(Tok::Word(std::mem::take(&mut word)));
+            }
             toks.push(Tok::Br);
             continue;
         }
-        // слова: сплит по пробелам и мягким \n
-        let mut words: Vec<String> = Vec::new();
-        let mut curw = String::new();
         for ch in r.text.chars() {
             if ch == ' ' || ch == '\n' {
-                if !curw.is_empty() {
-                    words.push(std::mem::take(&mut curw));
+                piece(&mut word, &mut curw, r, false);
+                if !word.is_empty() {
+                    toks.push(Tok::Word(std::mem::take(&mut word)));
                 }
             } else {
                 curw.push(ch);
             }
         }
-        if !curw.is_empty() {
-            words.push(curw);
+        piece(&mut word, &mut curw, r, true);
+    }
+    if !word.is_empty() {
+        toks.push(Tok::Word(word));
+    }
+
+    // подсказки адресов добавляются здесь (зависят от opts): к последнему слову
+    // ссылки, без пробела; живая гиперссылка (OSC 8) подсказки не требует
+    let live_link = opts.osc8 && !opts.profile.is_plain();
+    // Слово → куски: разрыв строки возможен только перед подсказкой адреса
+    // (она клеится к слову без пробела, но, не поместившись в остаток строки,
+    // уходит на следующую целиком); остальное слово неразрывно.
+    let expand = |word: Vec<Run>| -> Vec<Vec<Run>> {
+        let mut chunks: Vec<Vec<Run>> = vec![Vec::with_capacity(word.len())];
+        for mut part in word {
+            let hint_for = part.link_end && part.link.is_some() && !live_link;
+            part.link_end = false;
+            let Some(href) = part.link.clone().filter(|_| hint_for) else {
+                chunks.last_mut().expect("кусок всегда есть").push(part);
+                continue;
+            };
+            // mailto-префикс не делает адрес «другим» — подсказка не нужна
+            if href == part.text || href == format!("mailto:{}", part.text) {
+                chunks.last_mut().expect("кусок всегда есть").push(part);
+                continue;
+            }
+            let hint = if opts.profile.is_plain() {
+                format!(" <{href}>")
+            } else {
+                format!(" ({href})")
+            };
+            chunks.last_mut().expect("кусок всегда есть").push(part);
+            chunks.push(vec![Run {
+                text: hint,
+                st: Style::default().with_dim(),
+                link: None,
+                link_end: false,
+                br: false,
+            }]);
         }
-        for w in words {
-            toks.push(Tok::Word {
-                text: w,
-                st: r.st,
-                link: r.link.clone(),
-            });
+        chunks
+    };
+
+    /// Дописать группу атомов; не помещающуюся в строку — жёстко по клеткам.
+    fn push_atoms(
+        cur: &mut Vec<Run>,
+        cur_w: &mut usize,
+        lines: &mut Vec<Vec<Run>>,
+        atoms: Vec<Run>,
+        width: usize,
+    ) {
+        for a in atoms {
+            let mut text = String::new();
+            for ch in a.text.chars() {
+                let cw = char_width(ch);
+                if *cur_w + cw > width && !text.is_empty() {
+                    cur.push(Run {
+                        text: std::mem::take(&mut text),
+                        ..a.clone()
+                    });
+                    lines.push(std::mem::take(cur));
+                    *cur_w = 0;
+                }
+                text.push(ch);
+                *cur_w += cw;
+            }
+            if !text.is_empty() {
+                cur.push(Run { text, ..a });
+            }
         }
     }
-    // подсказки ссылок добавляются в render (зависят от opts)
+
+    let width_of = |atoms: &[Run]| -> usize { atoms.iter().map(|a| str_width(&a.text)).sum() };
+
     let mut lines: Vec<Vec<Run>> = Vec::new();
     let mut cur: Vec<Run> = Vec::new();
     let mut cur_w = 0usize;
@@ -817,83 +1006,39 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
                 cur_w = 0;
                 need_space = false;
             }
-            Tok::Word { text, st, link } => {
-                // подсказка адреса добавляется к последнему слову ссылки
-                let mut pieces: Vec<(String, Style, Option<String>, bool)> = Vec::new();
-                if let Some(href) = &link {
-                    // mailto-префикс не делает адрес «другим» — подсказка не нужна
-                    let mailto_same = href == &format!("mailto:{text}");
-                    if !(opts.osc8 && opts.profile != Profile::Plain)
-                        && href != &text
-                        && !mailto_same
-                    {
-                        pieces.push((text.clone(), st, Some(href.clone()), false));
-                        let hint = if opts.profile == Profile::Plain {
-                            format!(" <{href}>")
-                        } else {
-                            format!(" ({href})")
-                        };
-                        pieces.push((hint, Style::default().with_dim(), None, true));
-                    } else {
-                        pieces.push((text.clone(), st, Some(href.clone()), false));
-                    }
-                } else {
-                    pieces.push((text.clone(), st, None, false));
-                }
-                for (ptext, pst, plink, glue) in pieces {
-                    let pw = str_width(&ptext);
-                    let space_w = if need_space && !glue { 1 } else { 0 };
-                    if cur_w + space_w + pw > width && !cur.is_empty() {
-                        lines.push(std::mem::take(&mut cur));
-                        cur_w = 0;
-                        need_space = false;
-                    }
-                    if !cur.is_empty() && need_space && !glue {
-                        cur.push(Run {
-                            text: " ".to_string(),
-                            st: Style::default(),
-                            link: None,
-                            br: false,
-                        });
-                    }
-                    // сверхдлинное слово — жёсткий разрыв
-                    if pw > width && width > 1 && cur.is_empty() {
-                        let mut piece = String::new();
-                        for ch in ptext.chars() {
-                            let cw = crate::width::char_width(ch);
-                            if cur_w + cw > width && !piece.is_empty() {
-                                cur.push(Run {
-                                    text: std::mem::take(&mut piece),
-                                    st: pst,
-                                    link: plink.clone(),
-                                    br: false,
-                                });
+            Tok::Word(w) => {
+                for (ci, mut chunk) in expand(w).into_iter().enumerate() {
+                    let cw = width_of(&chunk);
+                    if ci == 0 {
+                        if need_space && !cur.is_empty() {
+                            // слово переносится целиком; иначе клеится к строке через пробел
+                            if cur_w + 1 + cw > width {
                                 lines.push(std::mem::take(&mut cur));
                                 cur_w = 0;
+                            } else {
+                                cur.push(Run {
+                                    text: " ".to_string(),
+                                    st: Style::default(),
+                                    link: None,
+                                    link_end: false,
+                                    br: false,
+                                });
+                                cur_w += 1;
                             }
-                            piece.push(ch);
-                            cur_w += cw;
                         }
-                        if !piece.is_empty() {
-                            cur.push(Run {
-                                text: piece,
-                                st: pst,
-                                link: plink,
-                                br: false,
-                            });
+                    } else if cur_w + cw > width && !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                        // с начала строки ведущий пробел подсказки не нужен
+                        if let Some(first) = chunk.first_mut() {
+                            if first.text.starts_with(' ') {
+                                first.text.remove(0);
+                            }
                         }
-                        need_space = true;
-                    } else {
-                        cur.push(Run {
-                            text: ptext,
-                            st: pst,
-                            link: plink,
-                            br: false,
-                        });
-                        cur_w += space_w + pw;
-                        need_space = true;
                     }
+                    push_atoms(&mut cur, &mut cur_w, &mut lines, chunk, width);
                 }
+                need_space = true;
             }
         }
     }
@@ -904,4 +1049,115 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
         lines.push(Vec::new());
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render_md(md: &str, profile: Profile, width: usize) -> String {
+        render(
+            &crate::parse_markdown(md),
+            &RenderOpts {
+                profile,
+                width,
+                wrap: true,
+                osc8: false,
+            },
+        )
+    }
+
+    #[test]
+    fn code_tabs_expand_to_four_column_stops() {
+        let out = render_md(
+            "```\nfn\tmain() {\n\tlet x\t= 1;\n}\n```\n",
+            Profile::Plain,
+            60,
+        );
+        assert_eq!(
+            out, "    fn  main() {\n        let x   = 1;\n    }\n",
+            "таб — до стопки, кратной 4, а не настройкам терминала"
+        );
+    }
+
+    #[test]
+    fn inline_tab_is_a_space() {
+        assert_eq!(render_md("a\tb `x\ty`\n", Profile::Plain, 60), "a b x y\n");
+    }
+
+    #[test]
+    fn empty_code_block_is_one_empty_line() {
+        assert_eq!(render_md("```\n```\n", Profile::Plain, 60), "\n");
+    }
+
+    #[test]
+    fn blank_code_lines_have_no_indent_or_sgr() {
+        let out = render_md("```sh\na\n\nb\n```\n", Profile::C256, 60);
+        assert_eq!(
+            out,
+            "    \x1b[38;5;245ma\x1b[0m\n\n    \x1b[38;5;245mb\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn code_is_highlighted_by_language() {
+        let out = render_md("```rust\nlet x = 1; // коммент\n```\n", Profile::C256, 60);
+        assert!(out.starts_with("    \x1b[1;38;5;141mlet"), "{out:?}");
+        assert!(out.contains("\x1b[38;5;81m1"), "{out:?}");
+        assert!(out.contains("\x1b[3;38;5;243m// коммент"), "{out:?}");
+        // блок без языка не подсвечивается: угаданный язык плодит ложные срабатывания
+        let out = render_md("```\nlet x = 1;\n```\n", Profile::C256, 60);
+        assert_eq!(out, "    \x1b[38;5;245mlet x = 1;\x1b[0m\n");
+        // подсветка расширяет табы до того, как режет на токены
+        let out = render_md("```rust\n\tlet x;\n```\n", Profile::C256, 60);
+        assert!(
+            out.starts_with("    \x1b[38;5;245m    \x1b[1;38;5;141mlet"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn list_item_starting_with_block_keeps_marker() {
+        assert_eq!(
+            render_md("- - a\n", Profile::Plain, 60),
+            "\x1b[1m- \x1b[0m\n  \x1b[1m- \x1b[0ma\n"
+        );
+        let out = render_md("- ```\n  x\n  ```\n", Profile::Plain, 60);
+        assert_eq!(out, "\x1b[1m- \x1b[0m\n      x\n");
+    }
+
+    #[test]
+    fn loose_list_keeps_blank_lines_between_items() {
+        let tight = render_md("- a\n- b\n", Profile::Plain, 60);
+        assert_eq!(tight, "\x1b[1m- \x1b[0ma\n\x1b[1m- \x1b[0mb\n");
+        let loose = render_md("- a\n\n- b\n", Profile::Plain, 60);
+        assert_eq!(loose, "\x1b[1m- \x1b[0ma\n\n\x1b[1m- \x1b[0mb\n");
+        // пункт, начатый с блока, в tight-списке — не признак loose
+        let tight_blocks = render_md("- ```\n  x\n  ```\n- b\n", Profile::Plain, 60);
+        assert_eq!(
+            tight_blocks,
+            "\x1b[1m- \x1b[0m\n      x\n\x1b[1m- \x1b[0mb\n"
+        );
+    }
+
+    #[test]
+    fn text_profile_has_no_escapes_and_marks_headings() {
+        let md = "# Один\n## Два\n### Три\n\nТекст *акцент* `код` и [ссылка](https://example.com).\n\n- пункт\n";
+        let out = render_md(md, Profile::Text, 60);
+        assert_eq!(
+            out,
+            "Один\n====\n\nДва\n---\n\n### Три\n\n\
+             Текст акцент код и ссылка <https://example.com>.\n\n- пункт\n"
+        );
+        // длинный заголовок: подчёркивание во всю его ширину, но не шире терминала
+        let out = render_md("# очень длинный заголовок\n", Profile::Text, 10);
+        assert_eq!(out, "очень\nдлинный\nзаголовок\n=========\n");
+    }
+
+    #[test]
+    fn plain_profile_keeps_attributes_but_no_color() {
+        let out = render_md("# Заголовок\n\n`код`\n", Profile::Plain, 60);
+        assert!(out.contains("\x1b[1mЗаголовок\x1b[0m"), "{out:?}");
+        assert!(!out.contains("38;"), "цвета в Plain нет: {out:?}");
+    }
 }
