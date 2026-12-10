@@ -33,8 +33,19 @@ pub type TtyResult<T> = Result<T, String>;
 impl Tty {
     /// Перевести tty в raw-режим (alternate screen включается отдельно).
     pub fn enable() -> TtyResult<Self> {
+        // проверяем ДО stty: иначе наружу уедет «stty raw -echo не выполнился»,
+        // не объясняющее пользователю ничего
         if !io::stdout().is_terminal() {
-            return Err("--tui требует терминал (stdout не tty)".into());
+            return Err(
+                "--tui нужен интерактивный терминал: stdout перенаправлен                  (труба/файл?) — для просмотра без терминала есть обычные режимы"
+                    .into(),
+            );
+        }
+        if !io::stdin().is_terminal() {
+            return Err(
+                "--tui нужен интерактивный терминал: stdin перенаправлен                  (</dev/null, пайп?) — редактор читает клавиатуру"
+                    .into(),
+            );
         }
         let saved = Command::new("stty")
             .arg("-g")
