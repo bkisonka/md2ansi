@@ -7,6 +7,7 @@
 //! signal()/poll() — уже слинкованная libc через extern "C"-объявления
 //! (обработчик SIGWINCH только взводит AtomicBool — async-signal-safe).
 
+use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,6 +133,21 @@ fn parse_size(out: &[u8]) -> TtyResult<(usize, usize)> {
         .ok_or("stty size: одна величина")?
         .map_err(|_| "stty size: не число")?;
     Ok((rows, cols))
+}
+
+/// Ширина (в колонках) настоящего терминала процесса — через /dev/tty, даже
+/// когда stdin/stdout — трубы: так mc запускает команды `%view`, не передавая
+/// ширину своего просмотрщика. None — управляющего терминала нет.
+pub fn terminal_cols() -> Option<usize> {
+    let tty = File::open("/dev/tty").ok()?;
+    let out = Command::new("stty")
+        .arg("size")
+        .stdin(tty)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let (_, cols) = parse_size(&out.stdout).ok()?;
+    (cols > 0).then_some(cols)
 }
 
 /// Ждать ввода на stdin до `timeout_ms` (отрицательное — бессрочно).

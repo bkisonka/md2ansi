@@ -1,98 +1,211 @@
 #!/usr/bin/env python3
 """E2E-проверка интеграции md2ansi с Midnight Commander на живой машине.
 
-Запускает mc в псевдо-терминале, открывает тестовый .md по F3 и проверяет,
-что просмотрщик показывает ANSI-рендер md2ansi (а не сырой markdown).
+Часть 1 — без mc: распознавание встроенного просмотрщика по окружению.
+Часть 2 — живой mc в псевдо-терминале: F3 на тестовом .md, и экран
+просмотрщика сверяется построчно с ожидаемым выводом md2ansi. Отдельный
+прогон: цвета в mc возможны только внешним пейджером (Enter → Open= … | less).
 
-Подводные камни эмуляции клавиш (нашли опытным путём):
-  - свежий mc ставит курсор на строку /.. (UP--DIR): перед F3 нужен Down;
-  - mc включает application keypad mode: стрелки/F3 идут как \\EO-серии;
-  - активной может оказаться правая панель: перед Down нужен Tab.
+Почему по экрану, а не по потоку байтов: встроенный просмотрщик mc
+(4.8.33 и текущий master) не разбирает ANSI — ESC он печатает точкой, а тело
+последовательности буквальным текстом. Прежняя версия этого теста искала в
+сыром потоке «\\x1b[» (это адресация курсора самого mc) и подстроки текста —
+и проходила на экране вида «.[1;38;2;96;175;255mЗаголовок.[0m».
 
-Запуск:  python3 dev/mc-e2e.py            # использует ~/.local/bin/md2ansi
-Код 0 — рендер показан; код 1 — нет.
+Экран восстанавливает мини-эмулятор терминала dev/vt.py: только то, что
+выдаёт ncurses (позиционирование курсора, SGR, очистка, переводы строк,
+отложенный перенос в правом нижнем углу — xenl).
+
+Запуск:  python3 -I dev/mc-e2e.py            # использует ~/.local/bin/md2ansi
+        (MD2ANSI_BIN — свежая сборка до установки)
+Код 0 — все проверки прошли; 1 — есть провалы; без mc проверка пропускается.
 """
 import os
 import pty
+import re
+import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import termios
-import time
 import fcntl
-import select
+import time
+
+# -I не добавляет каталог скрипта в sys.path — добавляем сами (это код репозитория)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vt import VT, display_width  # noqa: E402
 
 HOME = "/tmp/mc-home"          # чистый дом mc — детерминированное состояние панелей
 TESTDIR = "/tmp/mc-md-test"
-BIN = os.path.expanduser("~/.local/bin/md2ansi")
-USR_EXT = os.path.expanduser("~/.config/mc/mc.ext.ini")
+# путь абсолютный: прогон с относительным путём запускает бинарник из другого cwd
+BIN = os.path.abspath(os.environ.get("MD2ANSI_BIN") or os.path.expanduser("~/.local/bin/md2ansi"))
+MC = shutil.which("mc")
 
 DEMO = """# Заголовок
 
-Абзац с **жирным** и `кодом`.
+Абзац с **жирным**, `кодом` и [ссылкой](https://example.com/page).
+
+## Второй
+
+- пункт списка
+- второй
 
 | Имя | Значение |
 |:----|---------:|
 | альфа | 1 |
-
-- пункт списка
+| бета | 22 |
 
 ```js
-var x = 42;
+\tvar x = 42;
 ```
+
+> Цитата
 """
 
+results = {}
 
-def setup():
+
+def check(name, ok, detail=""):
+    results[name] = ok
+    print(("PASS " if ok else "FAIL ") + name + ((" — " + detail) if detail and not ok else ""))
+
+
+# ---------------------------------------------------------------- часть 1: распознавание без mc
+def expected_lines(cols):
+    """Ожидаемые строки просмотрщика: текстовый профиль на ширину терминала."""
+    p = subprocess.run([BIN, "--color=text", "--width", str(cols), "-"],
+                       input=DEMO.encode(), stdout=subprocess.PIPE, timeout=10)
+    return p.stdout.decode("utf-8").split("\n")
+
+
+def detection_checks():
+    """md2ansi в тех же условиях, в какие его ставит mc.ext: MC_EXT_FILENAME
+    задана, все потоки — трубы. На вход — тот же DEMO через stdin."""
+    mc_env = dict(os.environ, MC_EXT_FILENAME="/tmp/demo.md", MC_TMPDIR="/tmp/mc-e2e-tmpdir")
+    plain_env = {k: v for k, v in os.environ.items() if not k.startswith("MC_")}
+    pipes = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, input=DEMO.encode())
+
+    def run(args, env):
+        return subprocess.run([BIN] + args + ["-"], env=env, timeout=10, **pipes)
+
+    def clean(p):
+        return p.returncode == 0 and len(p.stdout) > 0 and b"\x1b" not in p.stdout
+
+    auto = run([], mc_env)
+    check("mc: без флагов — чистый текст, ни одного escape", clean(auto))
+    check("mc: старая строка «--color=always --width 120» — тоже чистый текст",
+          clean(run(["--color=always", "--width", "120"], mc_env)))
+    forced = run(["--color=256"], mc_env)
+    check("mc: явно заданная палитра (--color=256) сильнее авто-распознавания",
+          b"\x1b[38;5;" in forced.stdout)
+    check("mc: содержимое то же, что в --color=text", auto.stdout == expected_text_bytes())
+    normal = run(["--color=always"], plain_env)
+    check("без mc: --color=always в пайп по-прежнему даёт ANSI",
+          b"\x1b[38;2;" in normal.stdout)
+    check("--mc вне mc — чистый текст", clean(run(["--mc"], plain_env)))
+    both = run(["--mc", "--color=256"], plain_env)
+    check("--mc с явной палитрой — ошибка (просмотрщик показал бы коды как текст)",
+          both.returncode == 1 and b"--mc" in both.stderr)
+
+
+def expected_text_bytes():
+    p = subprocess.run([BIN, "--color=text", "-"], input=DEMO.encode(),
+                       stdout=subprocess.PIPE, timeout=10)
+    return p.stdout
+
+
+# ---------------------------------------------------------------- часть 2: живой mc
+def setup(view_cmd, open_cmd=None):
     shutil.rmtree(HOME, ignore_errors=True)
-    os.makedirs(HOME + "/.config/mc")
-    shutil.copy(USR_EXT, HOME + "/.config/mc/mc.ext.ini")
     shutil.rmtree(TESTDIR, ignore_errors=True)
+    os.makedirs(HOME + "/.config/mc")
     os.makedirs(TESTDIR)
-    open(TESTDIR + "/demo.md", "w").write(DEMO)
+    # только наша секция: тест не должен зависеть от mc.ext.ini пользователя.
+    # Бэкслеши в ini удваиваются (требование glib)
+    with open(HOME + "/.config/mc/mc.ext.ini", "w") as f:
+        f.write("[mc.ext.ini]\nVersion=unknown\n\n[md]\nRegex=\\\\.md$\n")
+        if open_cmd:
+            f.write("Open=" + open_cmd + "\n")
+        f.write("View=%view{ascii} " + view_cmd + "\n")
+    doc = TESTDIR + "/demo.md"
+    with open(doc, "w") as f:
+        f.write(DEMO)
+    return doc
 
 
-def main():
-    setup()
+def mc_is_shown(screen):
+    """mc на экране: в верхней строке подписи панелей Left и Right."""
+    return "Left" in screen[0] and "Right" in screen[0]
+
+
+def viewer_screen(view_cmd, rows, cols, open_cmd=None):
+    """mc в pty до demo.md и дальше. Без open_cmd — F3 (встроенный просмотрщик);
+    с open_cmd — Enter (команда Open=: внешний пейджер), затем q — назад в mc.
+    Возвращает (mc показал demo.md, строки экрана, был ли ANSI после нажатия,
+    вернулся ли mc после q — None, если q не нажимался)."""
+    setup(view_cmd, open_cmd)
     pid, fd = pty.fork()
     if pid == 0:
-        os.chdir(TESTDIR)
         os.environ["TERM"] = "xterm-256color"
         os.environ["HOME"] = HOME
-        os.execvp("mc", ["mc"])
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        os.chdir(TESTDIR)
+        os.execv(MC, [MC])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    vt = VT(rows, cols)
+    raw = bytearray()
 
-    buf = bytearray()
-
-    def pump(seconds):
+    def pump(seconds, until_quiet=0.0):
+        """Читать pty до `seconds` секунд; при until_quiet>0 — раньше, если
+        наступила такая тишина. Во время пауз читать ОБЯЗАТЕЛЬНО: иначе буфер
+        pty переполняется и mc блокируется в write()."""
         end = time.time() + seconds
+        last = time.time()
         while time.time() < end:
             r, _, _ = select.select([fd], [], [], 0.05)
             if r:
                 try:
                     d = os.read(fd, 65536)
                 except OSError:
-                    return False
+                    return
                 if not d:
-                    return False
-                buf.extend(d)
-        return True
+                    return
+                raw.extend(d)
+                vt.feed(d)
+                last = time.time()
+            elif until_quiet and time.time() - last >= until_quiet:
+                return
 
-    def key(seq, pause=0.8):
-        os.write(fd, seq)
-        pump(pause)
+    def key(seq, pause=0.8, until_quiet=0.0):
+        try:
+            os.write(fd, seq)
+            pump(pause, until_quiet)
+        except OSError:
+            pass
 
     pump(3.0)                    # старт mc
     key(b"\t")                   # активная панель — левая
-    key(b"\x1bOB")               # курсор вниз: /.. → demo.md
-    key(b"\x1bOR", 3.0)          # F3 — просмотр через mc.ext.ini
-    try:
-        key(b"\x1b[21~", 1.0)    # F10 — закрыть просмотрщик
-        key(b"\x1b[21~", 1.0)    # F10 — выход из mc
-        key(b"y", 1.0)           # «Yes» в диалоге выхода, если он появился
-    except OSError:
-        pass
+    key(b"\x1bOB")               # курсор вниз: /.. → demo.md (application keypad mode — \EO-серии)
+    mark = len(raw)
+    if open_cmd:
+        key(b"\r", 6.0, 1.0)     # Enter — команда Open=; ждём, пока экран устоится
+    else:
+        key(b"\x1bOR", 8.0, 1.0) # F3 — просмотр через mc.ext.ini
+    pump(2.0, 1.0)
+    screen = vt.text().split("\n")
+    shown = "demo.md" in bytes(raw).decode("utf-8", "replace")
+    colored = b"\x1b[38;2;" in bytes(raw[mark:])  # truecolor-последовательности md2ansi
+    back = None
+    if open_cmd:
+        key(b"q", 2.0, 1.0)      # выйти из пейджера
+        back = mc_is_shown(vt.text().split("\n"))
+    for seq in (b"\x1b[21~", b"\x1b[21~", b"y"):  # выход: F10, F10, «Yes» в диалоге
+        try:
+            os.write(fd, seq)
+        except OSError:
+            break
+        pump(1.0)
     try:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
@@ -102,28 +215,69 @@ def main():
         os.close(fd)
     except OSError:
         pass
+    shutil.rmtree(HOME, ignore_errors=True)
+    shutil.rmtree(TESTDIR, ignore_errors=True)
+    return shown, screen, colored, back
 
-    text = bytes(buf).decode("utf-8", errors="replace")
-    # смотрим только то, что после старта панелей
-    after_start = text[3000:]
 
-    checks = {
-        "mc запустился, demo.md видна": "demo.md" in text,
-        "рендер: «Заголовок»": "Заголовок" in after_start,
-        "рендер: «пункт списка»": "пункт списка" in after_start,
-        "рендер: код «var x = 42»": "var x = 42" in after_start,
-        "рендер: таблица (│ и Имя)": "│" in after_start and "Имя" in after_start,
-        "рендер: цвет (SGR после F3)": "\x1b[" in after_start,
-        "сырой markdown (```) не показан": "```" not in after_start,
-        "сырое «| Имя |» не показано": "| Имя" not in after_start,
-    }
-    ok = all(checks.values())
-    for name, res in checks.items():
-        print(("PASS " if res else "FAIL ") + name)
-    i = after_start.find("Заголовок")
-    if i >= 0:
-        print("--- фрагмент экрана просмотрщика ---")
-        print(repr(after_start[max(0, i - 40): i + 300]))
+def first_diff(got, exp):
+    for n, (g, e) in enumerate(zip(got, exp)):
+        if g != e:
+            return "строка экрана %d: %r ≠ %r" % (n + 2, g, e)
+    return "разное число строк: %d ≠ %d" % (len(got), len(exp))
+
+
+def live_mc_checks():
+    runs = [
+        ("рецепт README (md2ansi %f), 30x100", BIN + " %f", 30, 100),
+        ("старая строка (--color=always --width 120), 24x80",
+         BIN + " --color=always --width 120 %f", 24, 80),
+        ("явный --mc, 26x110", BIN + " --mc %f", 26, 110),
+    ]
+    for name, view_cmd, rows, cols in runs:
+        shown, screen, _, _ = viewer_screen(view_cmd, rows, cols)
+        check(name + ": mc запустился, demo.md видна", shown)
+        data = screen[1:rows - 1]  # строка 0 — статус просмотрщика, последняя — кнопки
+        exp = expected_lines(cols)[:rows - 2]
+        exp += [""] * (len(data) - len(exp))
+        check(name + ": экран просмотрщика = вывод md2ansi", data == exp,
+              first_diff(data, exp))
+        joined = "\n".join(screen)
+        garbage = re.search(r"\.\[[0-9;]*m", joined)
+        check(name + ": ни одной не разобранной escape-последовательности",
+              garbage is None, joined[:300])
+        check(name + ": строки не шире терминала",
+              all(display_width(line) <= cols for line in data))
+
+    # Цвета в mc — только внешним пейджером. У команд Open= stdin остаётся
+    # терминалом, поэтому ширина берётся у stty; q возвращает в mc
+    if shutil.which("less") is None:
+        print("ПРОПУЩЕНО: less не найден — рецепт с цветами не проверялся")
+        return
+    pager = BIN + " --color=always --width $(stty size | cut -d' ' -f2) %f | less -R"
+    shown, screen, colored, back = viewer_screen(BIN + " %f", 30, 100, open_cmd=pager)
+    check("пейджер: mc запустился, demo.md видна", shown)
+    # пейджер рисует на альтернативном экране (1049h), который мини-эмулятор
+    # не поддерживает, — смещение по строкам не проверяем, только факт рендера
+    check("пейджер: Enter показал рендер с цветами поверх mc",
+          colored and not mc_is_shown(screen)
+          and any(line.strip() == "Заголовок" for line in screen))
+    check("пейджер: строки не шире терминала",
+          all(display_width(line) <= 100 for line in screen))
+    check("пейджер: q возвращает в mc", back is True)
+
+
+def main():
+    if not os.path.exists(BIN):
+        print("нет бинарника:", BIN)
+        return 1
+    detection_checks()
+    if MC is None:
+        print("ПРОПУЩЕНО: mc не найден — живой просмотрщик не проверялся")
+    else:
+        live_mc_checks()
+    ok = all(results.values())
+    print("%d/%d" % (sum(results.values()), len(results)))
     return 0 if ok else 1
 
 

@@ -1,7 +1,8 @@
 //! CLI md2ansi: unix-фильтр Markdown → ANSI.
 //!
-//! md2ansi [ФАЙЛ…] [--width N] [--no-wrap] [--color РЕЖИМ] [--osc8]
-//!         [--html] [--lint] [-h|--help] [-V|--version]
+//! md2ansi [ФАЙЛ…] [--width N] [--no-wrap] [--color РЕЖИМ] [--osc8] [--mc]
+//!         [--html] [--lint] [--fix [--write]] [--tui [ФАЙЛ]] [-h|--help]
+//!         [-V|--version]
 //!
 //! Без ФАЙЛОВ (или при «-») читает stdin. Коды выхода: 0 — успех/чисто,
 //! 1 — ошибка ввода-вывода/использования, 1 от --lint при error-находках.
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 use md2ansi::ansi::{sgr_open, ColorMode, Profile, Style, RESET};
 use md2ansi::lint::{lint, LintIssue};
 use md2ansi::render_terminal::{render, RenderOpts};
+use md2ansi::width::str_width;
 use md2ansi::MdParser;
 
 const VERSION: &str = concat!(
@@ -29,8 +31,13 @@ md2ansi — Markdown → ANSI для терминала (порт парсера
 ФЛАГИ:
     --width N        ширина терминала (по умолчанию $COLUMNS или 80)
     --no-wrap        не переносить строки (жёсткие <br> работают)
-    --color РЕЖИМ    auto | always | never | truecolor | 256 | 16
+    --color РЕЖИМ    auto | always | never | text | truecolor | 256 | 16
+                     (text — без escape-последовательностей вообще)
     --osc8           гиперссылки OSC 8 (иначе адрес — подсказкой)
+    --mc             вывод для встроенного просмотрщика mc: как --color=text,
+                     ширина — не больше терминала. Распознаётся и без флага:
+                     без --color и с --color=always; явная палитра
+                     (truecolor/256/16) сильнее
     --html           выдать HTML парсера вместо ANSI (отладка)
     --lint           отчёт о проблемах разметки; exit 1 при ошибках
     --fix            исправленная разметка вместо ANSI (stdout)
@@ -42,17 +49,22 @@ md2ansi — Markdown → ANSI для терминала (порт парсера
     -V, --version    версия
 
 ОКРУЖЕНИЕ:
-    NO_COLOR, CLICOLOR_FORCE, COLORTERM, TERM, COLUMNS — стандартные.
+    NO_COLOR, CLICOLOR_FORCE, COLORTERM, TERM, COLUMNS — стандартные;
+    MC_EXT_FILENAME — задаёт mc командам %view (по нему md2ansi узнаёт
+    встроенный просмотрщик)
 
 ПРИМЕРЫ:
     md2ansi README.md | less -R
     md2ansi --lint doc.md
     git diff | md2ansi
 
-Интеграция с mc (~/.config/mc/mc.ext.ini или ~/.local/share/mc/mc.ext.ini):
+Интеграция с mc (~/.config/mc/mc.ext.ini или ~/.local/share/mc/mc.ext.ini).
+Встроенный просмотрщик mc не разбирает ANSI: escape-последовательности он
+показывает как текст. md2ansi распознаёт его по окружению и выдаёт чистый
+текст. Путь к бинарнику — полный:
     [md]
-    Regex=\\.md$
-    View=%view{ascii} md2ansi --width 120 %f
+    Regex=\\\\.md$
+    View=%view{ascii} /полный/путь/md2ansi %f
 ";
 
 struct Args {
@@ -61,6 +73,7 @@ struct Args {
     no_wrap: bool,
     color: Option<ColorMode>,
     osc8: bool,
+    mc: bool,
     html: bool,
     lint: bool,
     fix: bool,
@@ -75,6 +88,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         no_wrap: false,
         color: None,
         osc8: false,
+        mc: false,
         html: false,
         lint: false,
         fix: false,
@@ -126,6 +140,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 );
             }
             "--osc8" => out.osc8 = true,
+            "--mc" => out.mc = true,
             "--html" => out.html = true,
             "--lint" => out.lint = true,
             "--fix" => out.fix = true,
@@ -174,8 +189,31 @@ fn main() {
         eprintln!("md2ansi: --fix несовместим с --lint/--html");
         std::process::exit(1);
     }
+    if parsed.mc && parsed.color.is_some_and(forced_palette) {
+        eprintln!(
+            "md2ansi: --mc несовместим с --color=truecolor/256/16 — \
+             просмотрщик mc показывает escape-последовательности как текст"
+        );
+        std::process::exit(1);
+    }
     let code = run(&parsed);
     std::process::exit(code);
+}
+
+/// Палитра, заданная явно: не пересчитывается авто-определением.
+fn forced_palette(mode: ColorMode) -> bool {
+    matches!(
+        mode,
+        ColorMode::TrueColor | ColorMode::C256 | ColorMode::C16
+    )
+}
+
+/// Команда запущена из mc.ext как `%view{…}`: mc задаёт MC_EXT_FILENAME, а все
+/// потоки команды — трубы (у команд Open= stdin остаётся терминалом).
+fn in_mc_viewer() -> bool {
+    std::env::var_os("MC_EXT_FILENAME").is_some()
+        && !std::io::stdout().is_terminal()
+        && !std::io::stdin().is_terminal()
 }
 
 fn run(args: &Args) -> i32 {
@@ -267,17 +305,32 @@ fn run(args: &Args) -> i32 {
     }
 
     // ширина: --width > COLUMNS > 80
-    let width = args.width.unwrap_or_else(|| {
+    let mut width = args.width.unwrap_or_else(|| {
         std::env::var("COLUMNS")
             .ok()
             .and_then(|c| c.parse().ok())
             .filter(|&w| w >= 16)
             .unwrap_or(80)
     });
-    let profile = args
-        .color
-        .unwrap_or(ColorMode::Auto)
-        .detect(std::io::stdout().is_terminal());
+    // Встроенный просмотрщик mc не разбирает ANSI: escape-последовательности
+    // он показывает как текст. Поэтому для него — чистый текст (--mc или
+    // авто-распознавание; явно заданная палитра сильнее авто-распознавания).
+    let mc = args.mc || (args.color.map(forced_palette) != Some(true) && in_mc_viewer());
+    let profile = if mc {
+        Profile::Text
+    } else {
+        args.color
+            .unwrap_or(ColorMode::Auto)
+            .detect(std::io::stdout().is_terminal())
+    };
+    if mc {
+        // просмотрщик занимает терминал целиком: более широкие строки
+        // он переносил бы сам, ломая раскладку. mc ширину не передаёт —
+        // берём у настоящего терминала
+        if let Some(cols) = md2ansi::tty::terminal_cols() {
+            width = width.min(cols);
+        }
+    }
     // OSC 8: --osc8 перекрывает; иначе — tty + известный терминал
     let osc8 = args.osc8
         || (std::io::stdout().is_terminal()
@@ -292,7 +345,7 @@ fn run(args: &Args) -> i32 {
     let mut out = String::new();
     for (i, (_, src)) in sources.iter().enumerate() {
         if sources.len() > 1 {
-            out.push_str(&file_header(&names[i], profile));
+            out.push_str(&file_header(&names[i], profile, width));
         }
         out.push_str(&render(&parser.parse(src), &opts));
     }
@@ -301,17 +354,18 @@ fn run(args: &Args) -> i32 {
     0
 }
 
-/// Заголовок файла при нескольких входах: «─── имя ───».
-fn file_header(name: &str, profile: Profile) -> String {
+/// Заголовок файла при нескольких входах: «─── имя ───» во всю ширину.
+fn file_header(name: &str, profile: Profile, width: usize) -> String {
     let label = format!("─── {name} ");
-    let dash = "─".repeat(60usize.saturating_sub(label.chars().count()).max(1));
-    match profile {
-        Profile::Plain => format!("{label}{dash}\n"),
-        _ => format!(
+    let dash = "─".repeat(width.saturating_sub(str_width(&label)).max(1));
+    if profile.is_plain() {
+        format!("{label}{dash}\n")
+    } else {
+        format!(
             "{}{label}{dash}{}\n",
             sgr_open(&Style::default().with_dim(), profile),
             RESET
-        ),
+        )
     }
 }
 
