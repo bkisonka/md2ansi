@@ -22,6 +22,13 @@ fn trace() -> bool {
     std::env::var("MD2ANSI_TUI_TRACE").is_ok()
 }
 
+/// Режим TUI: правка (сплит) или просмотр (рендер на всю ширину).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Edit,
+    View,
+}
+
 /// Строка превью: готовый ANSI + видимая ширина.
 struct PvLine {
     ansi: String,
@@ -52,6 +59,7 @@ struct Tui {
     open_pending: bool,
     /// запрос имени при первом Ctrl+S без файла: Some(набранное имя)
     save_as: Option<String>,
+    mode: Mode,
 }
 
 const DIVIDER: &str = "│";
@@ -99,6 +107,7 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
         dialog: None,
         open_pending: false,
         save_as: None,
+        mode: Mode::Edit,
     };
     t.refresh_preview();
     t.set_status(
@@ -125,7 +134,6 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             continue;
         }
         let mut edited = false;
-        let mut force_draw = false;
         while let Some((key, eaten)) = decode(&inbuf) {
             inbuf.drain(..eaten);
             if trace() {
@@ -136,15 +144,15 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             if t.save_as.is_some() {
                 // запрос имени: любой другой ключ сбрасывает «ещё раз»-состояния
                 save_as_key(t, key);
-                force_draw = true;
                 continue;
             }
             if t.dialog.is_some() {
                 dialog_key(t, key);
-                force_draw = true;
                 continue;
             }
             match key {
+                Key::Char(_) | Key::Tab | Key::Enter | Key::Backspace | Key::Delete
+                    if t.mode == Mode::View => {}
                 Key::Char(c) => {
                     t.editor.insert_char(c);
                     edited = true;
@@ -167,19 +175,78 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
                         edited = true;
                     }
                 }
-                Key::Up => t.editor.up(),
-                Key::Down => t.editor.down(),
-                Key::Left => t.editor.left(),
-                Key::Right => t.editor.right(),
-                Key::Home => t.editor.home(),
-                Key::End => t.editor.end(),
-                Key::PageUp => t.editor.page_up(pane_h(t)),
-                Key::PageDown => t.editor.page_down(pane_h(t)),
+                Key::F5 | Key::Ctrl('r') => {
+                    t.mode = if t.mode == Mode::Edit {
+                        Mode::View
+                    } else {
+                        Mode::Edit
+                    };
+                    t.refresh_preview();
+                    t.set_status(
+                        if t.mode == Mode::View {
+                            "просмотр — F5 вернуться к правке"
+                        } else {
+                            "правка"
+                        },
+                        false,
+                    );
+                }
+                Key::Up => {
+                    if t.mode == Mode::View {
+                        t.pv_top = t.pv_top.saturating_sub(1);
+                    } else {
+                        t.editor.up();
+                    }
+                }
+                Key::Down => {
+                    if t.mode == Mode::View {
+                        t.pv_top = (t.pv_top + 1).min(t.preview.len().saturating_sub(1));
+                    } else {
+                        t.editor.down();
+                    }
+                }
+                Key::Left => {
+                    if t.mode == Mode::Edit {
+                        t.editor.left();
+                    }
+                }
+                Key::Right => {
+                    if t.mode == Mode::Edit {
+                        t.editor.right();
+                    }
+                }
+                Key::Home => {
+                    if t.mode == Mode::View {
+                        t.pv_top = 0;
+                    } else {
+                        t.editor.home();
+                    }
+                }
+                Key::End => {
+                    if t.mode == Mode::View {
+                        t.pv_top = t.preview.len().saturating_sub(pane_h(t));
+                    } else {
+                        t.editor.end();
+                    }
+                }
+                Key::PageUp => {
+                    if t.mode == Mode::View {
+                        t.pv_top = t.pv_top.saturating_sub(pane_h(t));
+                    } else {
+                        t.editor.page_up(pane_h(t));
+                    }
+                }
+                Key::PageDown => {
+                    if t.mode == Mode::View {
+                        t.pv_top = (t.pv_top + pane_h(t)).min(t.preview.len().saturating_sub(1));
+                    } else {
+                        t.editor.page_down(pane_h(t));
+                    }
+                }
                 Key::Ctrl('s') => {
                     if t.path.is_none() {
                         // файла ещё нет: спрашиваем имя в строке статуса
                         t.save_as = Some(String::new());
-                        force_draw = true;
                     } else {
                         match save(t) {
                             Ok(()) => t.set_status("сохранено", false),
@@ -225,7 +292,6 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
                             tree.set_filter(".md");
                             t.dialog = Some(tree);
                             t.open_pending = false;
-                            force_draw = true;
                         }
                         Err(e) => t.set_status(&format!("диалог: {e}"), true),
                     }
@@ -238,10 +304,15 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             t.refresh_preview();
             t.open_pending = false;
         }
-        if edited || force_draw {
-            clamp_scrolls(t);
-            draw(t)?;
+        // кадр — после каждого ключа: перерисовка дешёвая, а чистая
+        // навигация (стрелки/скролл) иначе не обновляет экран
+        if edited {
+            t.dirty = true;
+            t.refresh_preview();
+            t.open_pending = false;
         }
+        clamp_scrolls(t);
+        draw(t)?;
     }
 }
 
@@ -384,7 +455,12 @@ fn refresh_preview_impl(t: &mut Tui) {
     let text = t.editor.text();
     let (html, mask) = t.parser.parse_with_mask(&text);
     t.lint_count = lint(&text, &mask, t.parser.tabs()).len();
-    let pane_w = preview_w(t);
+    // просмотр рендерится на всю ширину терминала
+    let pane_w = if t.mode == Mode::View {
+        t.cols
+    } else {
+        preview_w(t)
+    };
     let opts = RenderOpts {
         profile: t.profile,
         width: pane_w,
@@ -426,15 +502,19 @@ fn clamp_scrolls(t: &mut Tui) {
     if t.editor.col + 1 > t.x_off + content_w {
         t.x_off = t.editor.col + 1 - content_w;
     }
-    // превью: пропорционально позиции курсора
+    // превью: в правке — пропорционально курсору; в просмотре — ручной скролл
     let total = t.preview.len().max(1);
-    let frac = if t.editor.line_count() <= 1 {
-        0.0
-    } else {
-        t.editor.row as f64 / (t.editor.line_count() - 1) as f64
-    };
     let max_top = total.saturating_sub(h);
-    t.pv_top = ((frac * max_top as f64).round() as usize).min(max_top);
+    if t.mode == Mode::Edit {
+        let frac = if t.editor.line_count() <= 1 {
+            0.0
+        } else {
+            t.editor.row as f64 / (t.editor.line_count() - 1) as f64
+        };
+        t.pv_top = ((frac * max_top as f64).round() as usize).min(max_top);
+    } else {
+        t.pv_top = t.pv_top.min(max_top);
+    }
 }
 
 fn gutter_w(t: &Tui) -> usize {
@@ -603,8 +683,17 @@ fn draw(t: &mut Tui) -> Result<(), String> {
     frame.push_str("\x1b[H");
 
     for r in 0..h {
-        let line_idx = t.ed_top + r;
         frame.push_str(&format!("\x1b[{};1H", r + 1));
+        if t.mode == Mode::View {
+            // просмотр: рендер на всю ширину терминала
+            if let Some(pv) = t.preview.get(t.pv_top + r) {
+                frame.push_str(&pv.ansi);
+            }
+            frame.push_str(RESET);
+            frame.push_str("\x1b[K");
+            continue;
+        }
+        let line_idx = t.ed_top + r;
         // гуттер + содержимое строки редактора
         if line_idx < t.editor.line_count() {
             let num = format!("{:>w$} ", line_idx + 1, w = digits(t.editor.line_count()));
@@ -660,8 +749,14 @@ fn draw(t: &mut Tui) -> Result<(), String> {
         format!(
             " сохранить как: {name}▌  (Enter — сохранить в каталог запуска, пустое имя — отмена)"
         )
+    } else if t.mode == Mode::View {
+        format!(
+            " {file}{lint_msg} │ ПРОСМОТР │ F5 правка · ↑↓ прокрутка · Ctrl+S сохранить · Ctrl+Q выход"
+        )
     } else {
-        format!(" {file}{pos}{lint_msg} │ Ctrl+S сохранить · Ctrl+O открыть · Ctrl+Q выход")
+        format!(
+            " {file}{pos}{lint_msg} │ ПРАВКА │ Ctrl+S · Ctrl+O открыть · F5 просмотр · Ctrl+Q выход"
+        )
     };
     let visible = str_width(&bar).min(t.cols);
     frame.push_str("\x1b[7m");
@@ -695,7 +790,8 @@ fn draw(t: &mut Tui) -> Result<(), String> {
             (top + 2).min(t.rows),
             filter_col.min(t.cols)
         ));
-    } else {
+    } else if t.mode == Mode::Edit {
+        // в просмотре курсор спрятан: кадр уже начался с ?25l
         let cur_screen_row = t.editor.row.saturating_sub(t.ed_top) + 1;
         let cur_screen_col = gutter + (t.editor.col - t.x_off) + 1;
         frame.push_str(&format!(
@@ -703,8 +799,8 @@ fn draw(t: &mut Tui) -> Result<(), String> {
             cur_screen_row.min(t.rows),
             cur_screen_col.min(t.cols)
         ));
+        frame.push_str("\x1b[?25h");
     }
-    frame.push_str("\x1b[?25h");
 
     io::stdout()
         .write_all(frame.as_bytes())

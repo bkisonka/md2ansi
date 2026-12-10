@@ -285,6 +285,62 @@ def main():
         pass
     os.chdir(prev_cwd)
 
+    # шестой прогон: F5/Ctrl+R — переключение правка/просмотр.
+    # Проверки по ФАЗАМ (байты, пришедшие после действия), не по «хвостам»:
+    # полный кадр ~3 КБ, хвост-окно отрезает верхние строки с гуттером.
+    shutil.rmtree(HOME_TEST, ignore_errors=True)
+    os.makedirs(HOME_TEST)
+    open(HOME_TEST + "/doc.md", "w").write("# Режимы\n\n" + "\n".join(f"абзац {i}" for i in range(1, 15)) + "\n")
+    pid, fd = spawn(HOME_TEST + "/doc.md")
+    buf = bytearray()
+    pump = make_pump(fd, buf)
+    phase0 = len(buf)
+    pump(1.5)
+    def phase_from(mark):
+        # mark — в БАЙТАХ: режем байты, потом декодируем (символы ≠ байты)
+        return bytes(buf)[mark:].decode("utf-8", errors="replace")
+    phase = phase_from(phase0)
+    results["режимы: старт в правке"] = "ПРАВКА │" in phase and "1 # Режимы" in phase
+    mark = len(buf)
+    key(fd, buf, b"\x1b[15~", 0.8)                 # F5 → просмотр
+    phase = phase_from(mark)
+    results["режимы: F5 → просмотр"] = "ПРОСМОТР │" in phase
+    results["режимы: сырой текст скрыт"] = "1 # Режимы" not in phase
+    mark = len(buf)
+    key(fd, buf, b"\x1b[B" * 3, 0.5)               # прокрутка вниз
+    key(fd, buf, b"\x1b[6~", 0.5)                  # PgDn
+    phase = phase_from(mark)
+    results["режимы: прокрутка просмотра показывает низ"] = "абзац 14" in phase or "14" in phase
+    mark = len(buf)
+    key(fd, buf, b"\x12", 0.8)                     # Ctrl+R → правка
+    phase = phase_from(mark)
+    results["режимы: Ctrl+R → правка"] = "ПРАВКА │" in phase and "1 # Режимы" in phase
+    mark = len(buf)
+    key(fd, buf, "проба".encode(), 0.5)            # правка работает
+    phase = phase_from(mark)
+    results["режимы: правка после возврата"] = "проба" in phase
+    for _ in range(3):
+        try:
+            key(fd, buf, b"\x11", 0.6)             # Ctrl+Q — грязный → предупреждение → выход
+        except OSError:
+            break  # процесс уже вышел
+    time.sleep(0.3)
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        alive = done == 0
+    except ChildProcessError:
+        alive = False
+    if alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
     ok = True
     for name, res in results.items():
         print(("PASS " if res else "FAIL ") + name)

@@ -18,6 +18,7 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    F5,
     /// Ctrl+буква: 's', 'q' и т.д. (байт < 0x20 → буква = байт + 0x60)
     Ctrl(char),
 }
@@ -121,6 +122,7 @@ fn decode_csi(buf: &[u8]) -> Option<(Key, usize)> {
         b"\x1b[3~" => Key::Delete,
         b"\x1b[5~" => Key::PageUp,
         b"\x1b[6~" => Key::PageDown,
+        b"\x1b[15~" => Key::F5,
         _ => Key::Ctrl(' '), // неизвестный CSI — съесть целиком
     };
     Some((k, end + 1))
@@ -187,6 +189,7 @@ mod tests {
         assert_eq!(decode(b"\x1b[3~"), Some((Key::Delete, 4)));
         assert_eq!(decode(b"\x1b[5~"), Some((Key::PageUp, 4)));
         assert_eq!(decode(b"\x1b[6~"), Some((Key::PageDown, 4)));
+        assert_eq!(decode(b"\x1b[15~"), Some((Key::F5, 5)));
     }
 
     #[test]
