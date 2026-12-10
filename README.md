@@ -59,20 +59,52 @@ md2ansi --lint doc.md
 в `src/ansi.rs`, легко перенастроить; после изменения перегенерируй снапшоты:
 `sh scripts/make-snapshots.sh`.
 
-## Midnight Commander
+## Midnight Commander (проверено на живом mc 4.8.33)
 
 F3 открывает .md отрендеренным, скроллинг и поиск делает встроенный
-просмотрщик mc. В `~/.config/mc/mc.ext.ini` (новые версии) или
-`~/.local/share/mc/mc.ext.ini`:
+просмотрщик mc; он интерпретирует ANSI — цвета и рамки таблиц работают
+(проверено вплоть до truecolor). Для правки по F4 остаётся mcedit
+с подсветкой Markdown — системная секция `[markdown]` (`Include=editor`)
+продолжает действовать.
 
-```ini
-[md]
-Regex=\.md$
-View=%view{ascii} md2ansi --width 120 %f
+Установка на примере macOS/Homebrew:
+
+```sh
+cargo build --release && mkdir -p ~/.local/bin
+cp target/release/md2ansi ~/.local/bin/          # бинарник вне PATH не обязан жить
 ```
 
-Для правки по F4 остаётся mcedit с подсветкой Markdown
-(`~/.local/share/mc/syntax/`).
+Секция добавляется в пользовательский `~/.config/mc/mc.ext.ini`.
+Проще всего скопировать системный файл целиком и вставить секцию
+первой — это тот же путь, что у mc (F9 → Command → Edit extension file),
+и он не зависит от того, заменяет ли пользовательский файл системный
+или мержится с ним:
+
+```sh
+cp /opt/homebrew/etc/mc/mc.ext.ini ~/.config/mc/mc.ext.ini
+```
+
+```ini
+# вставить сразу после секции [mc.ext.ini] с Version=
+[md]
+Regex=\\.mk?d$          # бэкслеши в ini удваиваются (требование glib)
+RegexIgnoreCase=true
+View=%view{ascii} /Users/ВАШ_ЮЗЕР/.local/bin/md2ansi --color=always --width 120 %f
+```
+
+Два момента, проверенных на практике:
+
+- **`--color=always` обязателен**: mc запускает команду через пайп,
+  авто-детекция без него честно решит «не tty» и выдаст plain;
+- путь до бинарника — абсолютный (mc не обязан знать про `~/.local/bin`).
+
+Ширина `120` фиксированная: mc не передаёт ширину терминала во View-команду;
+если терминал уже — уменьшите, или возьмите `--no-wrap` и отдайте перенос
+самому mcview. После правки mc.ext.ini перезапустите mc.
+
+В `dev/mc-e2e.py` — автотест всей цепочки (mc в pty, F3, проверка рендера),
+выявивший и задокументировавший нюансы эмуляции клавиш: свежий mc ставит
+курсор на `/..`, стрелки в application keypad mode идут как `\EO`-серии.
 
 ## Линтер
 
