@@ -117,6 +117,9 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
     event_loop(&mut t, &guard.0)
 }
 
+// deferred — счётчик отложенных перерисовок: на пути Ctrl+Q (выход) его
+// последнее присваивание естественно не читается — это состояние автомата
+#[allow(unused_assignments)]
 fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
     let mut inbuf: Vec<u8> = Vec::new();
     draw(t)?;
@@ -134,6 +137,7 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
             continue;
         }
         let mut edited = false;
+        let mut deferred = 0usize;
         while let Some((key, eaten)) = decode(&inbuf) {
             inbuf.drain(..eaten);
             if trace() {
@@ -308,8 +312,18 @@ fn event_loop(t: &mut Tui, tty: &Tty) -> Result<(), String> {
         // навигация (стрелки/скролл) иначе не обновляет экран
         if edited {
             t.dirty = true;
-            t.refresh_preview();
             t.open_pending = false;
+            // коалесинг на больших документах: parse+render стоят ~90 мс/МБ,
+            // пока ввод продолжается — откладываем перерасчёт превью и кадр;
+            // раз в три отложенные правки рисуем всё равно (анти-голодание).
+            // Очередь опустела — считаем паузу: пересчитываем и рисуем.
+            let postpone = !inbuf.is_empty() && deferred < 3;
+            deferred = if postpone { deferred + 1 } else { 0 };
+            if postpone {
+                clamp_scrolls(t);
+                continue;
+            }
+            t.refresh_preview();
         }
         clamp_scrolls(t);
         draw(t)?;
