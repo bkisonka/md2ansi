@@ -1,10 +1,11 @@
-//! Терминал как устройство (md2ansi --tui): raw-режим, размер, SIGWINCH.
+//! Терминал как устройство (md2ansi --tui): raw-режим, размер, SIGWINCH,
+//! ожидание ввода.
 //!
 //! Ethos «без крейтов»: tcgetattr/tcsetattr не используются (раскладки
 //! termios у macOS и Linux разные) — raw-режим через дочерний `stty`
 //! с сохранением состояния `stty -g`; размер — `stty size` (редко);
-//! SIGWINCH ловится объявлением signal() из уже слинкованной libc —
-//! обработчик только взводит AtomicBool (async-signal-safe).
+//! signal()/poll() — уже слинкованная libc через extern "C"-объявления
+//! (обработчик SIGWINCH только взводит AtomicBool — async-signal-safe).
 
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
@@ -14,9 +15,25 @@ static RESIZED: AtomicBool = AtomicBool::new(false);
 
 const SIGWINCH: i32 = 28; // одинаков на macOS и Linux
 
+/// Минимальный терминал, в котором TUI запускается. Меньше — правка
+/// невозможна; но уже запущенный редактор при сжатии окна не бросает буфер.
+pub const MIN_ROWS: usize = 6;
+pub const MIN_COLS: usize = 20;
+
 extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
 }
+
+/// struct pollfd: одинаковое ABI на macOS и Linux (int, short, short).
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x001;
 
 extern "C" fn on_winch(_sig: i32) {
     RESIZED.store(true, Ordering::SeqCst);
@@ -37,13 +54,15 @@ impl Tty {
         // не объясняющее пользователю ничего
         if !io::stdout().is_terminal() {
             return Err(
-                "--tui нужен интерактивный терминал: stdout перенаправлен                  (труба/файл?) — для просмотра без терминала есть обычные режимы"
+                "--tui нужен интерактивный терминал: stdout перенаправлен (труба/файл?) — \
+                 для просмотра без терминала есть обычные режимы"
                     .into(),
             );
         }
         if !io::stdin().is_terminal() {
             return Err(
-                "--tui нужен интерактивный терминал: stdin перенаправлен                  (</dev/null, пайп?) — редактор читает клавиатуру"
+                "--tui нужен интерактивный терминал: stdin перенаправлен (</dev/null, пайп?) — \
+                 редактор читает клавиатуру"
                     .into(),
             );
         }
@@ -57,7 +76,7 @@ impl Tty {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        self::stty_raw()?;
+        stty_raw()?;
         unsafe {
             // тип обработчика: usize-ABI функции signal() (без libc-крейта)
             let handler = on_winch as extern "C" fn(i32) as usize;
@@ -71,7 +90,7 @@ impl Tty {
         RESIZED.swap(false, Ordering::SeqCst)
     }
 
-    /// Размер терминала (строки, колонки) из `stty size`.
+    /// Размер терминала (строки, колонки) из `stty size` — какой есть.
     pub fn size() -> TtyResult<(usize, usize)> {
         let out = Command::new("stty")
             .arg("size")
@@ -79,22 +98,7 @@ impl Tty {
             .stderr(Stdio::null())
             .output()
             .map_err(|e| format!("stty size: {e}"))?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        let mut parts = s.split_whitespace().map(str::parse::<usize>);
-        let rows = parts
-            .next()
-            .ok_or("stty size: пусто")?
-            .map_err(|_| "stty size: не число")?;
-        let cols = parts
-            .next()
-            .ok_or("stty size: одна величина")?
-            .map_err(|_| "stty size: не число")?;
-        if rows < 6 || cols < 20 {
-            return Err(format!(
-                "терминал слишком мал: {rows}x{cols} (нужно ≥ 6x20)"
-            ));
-        }
-        Ok((rows, cols))
+        parse_size(&out.stdout)
     }
 
     /// Вернуть терминал в исходное состояние.
@@ -113,6 +117,35 @@ impl Tty {
         let _ = io::stdout().write_all(b"\x1b[?1049l\x1b[?25h");
         let _ = io::stdout().flush();
     }
+}
+
+/// (строки, колонки) из вывода `stty size`.
+fn parse_size(out: &[u8]) -> TtyResult<(usize, usize)> {
+    let s = String::from_utf8_lossy(out);
+    let mut parts = s.split_whitespace().map(str::parse::<usize>);
+    let rows = parts
+        .next()
+        .ok_or("stty size: пусто")?
+        .map_err(|_| "stty size: не число")?;
+    let cols = parts
+        .next()
+        .ok_or("stty size: одна величина")?
+        .map_err(|_| "stty size: не число")?;
+    Ok((rows, cols))
+}
+
+/// Ждать ввода на stdin до `timeout_ms` (отрицательное — бессрочно).
+/// false — ввода нет: истёк таймаут или пришёл сигнал (SIGWINCH прерывает
+/// poll, в отличие от read: перерисовка при сжатии окна не ждёт клавиши).
+pub fn wait_input(timeout_ms: i32) -> bool {
+    let mut fds = PollFd {
+        fd: 0,
+        events: POLLIN,
+        revents: 0,
+    };
+    // poll читает ровно один элемент; указатель валиден всё время вызова
+    let rc = unsafe { poll(&mut fds, 1, timeout_ms) };
+    rc > 0 && fds.revents & POLLIN != 0
 }
 
 fn stty_raw() -> TtyResult<()> {
@@ -150,4 +183,18 @@ pub fn install_panic_hook() {
         let _ = io::stdout().flush();
         hook(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_parsing() {
+        assert_eq!(parse_size(b"30 120\n"), Ok((30, 120)));
+        assert_eq!(parse_size(b"24 80"), Ok((24, 80)));
+        assert!(parse_size(b"").is_err());
+        assert!(parse_size(b"30\n").is_err());
+        assert!(parse_size(b"x y\n").is_err());
+    }
 }

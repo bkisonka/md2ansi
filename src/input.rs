@@ -40,6 +40,8 @@ pub fn decode(buf: &[u8]) -> Option<(Key, usize)> {
             let ch = (b'a' + b - 1) as char;
             Some((Key::Ctrl(ch), 1))
         }
+        // Ctrl+\, Ctrl+], Ctrl+^, Ctrl+_ — тоже управляющие, а не «битый UTF-8»
+        0x1c..=0x1f => Some((Key::Ctrl(['\\', ']', '^', '_'][(b - 0x1c) as usize]), 1)),
         0x20..=0x7e => Some((Key::Char(b as char), 1)),
         _ => decode_utf8(buf),
     }
@@ -128,19 +130,20 @@ fn decode_csi(buf: &[u8]) -> Option<(Key, usize)> {
     Some((k, end + 1))
 }
 
-/// Дочитать байты из stdin: неблокирующее поведение через готовый буфер.
-/// Возвращает, сколько байт реально прочитано (0 — ничего за паузу).
-pub fn read_more(buf: &mut Vec<u8>) -> usize {
+/// Дочитать байты из stdin — после того, как tty::wait_input сообщил, что ввод
+/// есть (сам по себе read блокируется). false — stdin закрыт (EOF или ошибка):
+/// редактор больше не получит ни одной клавиши.
+pub fn read_more(buf: &mut Vec<u8>) -> bool {
     use std::io::Read;
     let mut chunk = [0u8; 4096];
     match std::io::stdin().read(&mut chunk) {
-        Ok(0) => 0,
+        Ok(0) => false,
         Ok(n) => {
             buf.extend_from_slice(&chunk[..n]);
-            n
+            true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-        Err(_) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => true,
+        Err(_) => false,
     }
 }
 
@@ -159,6 +162,11 @@ mod tests {
         assert_eq!(decode(b"\r"), Some((Key::Enter, 1)));
         assert_eq!(decode(b"\t"), Some((Key::Tab, 1)));
         assert_eq!(decode(b"\x7f"), Some((Key::Backspace, 1)));
+        // Ctrl+\ ] ^ _ — управляющие комбинации, а не замещающий символ в тексте
+        assert_eq!(decode(b"\x1c"), Some((Key::Ctrl('\\'), 1)));
+        assert_eq!(decode(b"\x1d"), Some((Key::Ctrl(']'), 1)));
+        assert_eq!(decode(b"\x1e"), Some((Key::Ctrl('^'), 1)));
+        assert_eq!(decode(b"\x1f"), Some((Key::Ctrl('_'), 1)));
     }
 
     #[test]

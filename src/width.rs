@@ -25,6 +25,57 @@ pub fn str_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
 }
 
+/// Начало строки, вмещающееся в `max` клеток; если пришлось резать —
+/// последний видимый символ заменяется на «…». Нулевую ширину дают
+/// объединяющие и управляющие символы — они не расходуют лимит.
+pub fn fit_to_width(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut w = 0;
+    let mut cut = false;
+    for ch in s.chars() {
+        let cw = char_width(ch);
+        if w + cw > max {
+            cut = true;
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    if !cut {
+        return out;
+    }
+    let mut trimmed = String::with_capacity(out.len());
+    let mut tw = 0;
+    for ch in out.chars() {
+        let cw = char_width(ch);
+        if tw + cw > max - 1 {
+            break;
+        }
+        trimmed.push(ch);
+        tw += cw;
+    }
+    trimmed.push('…');
+    trimmed
+}
+
+/// Конец строки, вмещающийся в `max` клеток (для правых частей строк статуса).
+pub fn tail_to_width(s: &str, max: usize) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut w = 0;
+    for ch in s.chars().rev() {
+        let cw = char_width(ch);
+        if w + cw > max {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.into_iter().rev().collect()
+}
+
 const ZERO_WIDTH: &[(u32, u32)] = &[
     (0x0300, 0x036F), // combining diacritical marks
     (0x0483, 0x0489),
@@ -155,5 +206,29 @@ mod tests {
         assert_eq!(str_width("\u{200B}"), 0, "ZWSP нулевая");
         assert_eq!(str_width("→"), 1);
         assert_eq!(str_width(""), 0);
+    }
+
+    #[test]
+    fn fit_and_tail_by_cells() {
+        assert_eq!(fit_to_width("привет", 10), "привет", "влезает целиком");
+        assert_eq!(fit_to_width("привет", 6), "привет");
+        assert_eq!(fit_to_width("привет", 5), "прив…", "режем по клеткам");
+        assert_eq!(
+            fit_to_width("世界人", 4),
+            "世…",
+            "широкий символ не разрезается"
+        );
+        assert_eq!(fit_to_width("世界人", 6), "世界人");
+        assert_eq!(
+            fit_to_width("世界人", 2),
+            "…",
+            "один широкий не влезает с многоточием"
+        );
+        assert_eq!(fit_to_width("abc", 0), "");
+        assert_eq!(fit_to_width("", 5), "");
+        assert_eq!(tail_to_width("abc.def", 3), "def");
+        assert_eq!(tail_to_width("abc.def", 10), "abc.def");
+        assert_eq!(tail_to_width("世界人", 4), "界人", "хвост по клеткам");
+        assert_eq!(tail_to_width("abc", 0), "");
     }
 }

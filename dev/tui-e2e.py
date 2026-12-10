@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """E2E-проверка --tui: mc-подобный прогон в pty.
 
-Проверяет: старт (две панели + статус), набор текста с живым превью,
-стрелки, Ctrl+S с записью на диск, двойной Ctrl+Q с предупреждением.
+Прогоны 1–6 — по подстрокам потока: старт (две панели + статус), набор
+текста с живым превью, стрелки, Ctrl+S с записью на диск, двойной Ctrl+Q
+с предупреждением, Ctrl+O, режимы правки/просмотра.
 
-Запуск: python3 dev/tui-e2e.py
+Прогоны 7–10 — по ЭКРАНУ (dev/vt.py восстанавливает строки и курсор):
+Esc и пакеты клавиш, изменение размера окна, строка статуса ровно в
+ширину терминала, курсор в клетках (табы, широкие символы), файлы с CRLF.
+По подстрокам этого не проверить: кадр — это адресация курсора и текст.
+
+Запуск: python3 -I dev/tui-e2e.py
+        (тестирует установленный бинарник; MD2ANSI_BIN — свежая сборка)
 """
 import os
 import pty
@@ -17,8 +24,15 @@ import time
 import fcntl
 import select
 
+# -I не добавляет каталог скрипта в sys.path — добавляем сами (это код репозитория)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vt import VT, display_width  # noqa: E402
+
 HOME_TEST = "/tmp/md2ansi-tui-test"
-BIN = os.path.expanduser("~/.local/bin/md2ansi")
+FRAME_START = b"\x1b[?25l\x1b[H"   # начало кадра md2ansi: спрятать курсор, домой
+# тестируется установленный бинарник; MD2ANSI_BIN — свежая сборка до установки
+# путь абсолютный: прогон с относительным путём запускает бинарник из другого cwd
+BIN = os.path.abspath(os.environ.get("MD2ANSI_BIN") or os.path.expanduser("~/.local/bin/md2ansi"))
 
 
 def spawn(path):
@@ -55,7 +69,10 @@ def make_pump(fd, buf):
 def key(fd, buf, seq, pause=0.35):
     # во время паузы ОБЯЗАТЕЛЬНО читаем pty (иначе переполняется буфер вывода,
     # приложение блокируется в отрисовке) — и слитое дописываем в общий поток
-    os.write(fd, seq)
+    try:
+        os.write(fd, seq)
+    except OSError:
+        return  # процесс уже вышел (pty закрыт): проверки по кадрам провалятся сами
     end = time.time() + pause
     while time.time() < end:
         r, _, _ = select.select([fd], [], [], 0.05)
@@ -68,7 +85,258 @@ def key(fd, buf, seq, pause=0.35):
                 buf.extend(d)  # слитое — часть общего потока кадра
 
 
+class Screen:
+    """Сессия --tui в pty заданного размера + восстановленный экран."""
+
+    def __init__(self, path, rows, cols):
+        self.rows, self.cols = rows, cols
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["TERM"] = "xterm-256color"
+            os.execvp(BIN, [BIN, "--tui"] + ([path] if path else []))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.pid, self.fd = pid, fd
+        self.vt = VT(rows, cols)
+        self.frames = 0      # сколько кадров приложение нарисовано с момента создания
+        self.carry = b""
+
+    def pump(self, seconds, quiet=0.0):
+        """Читать pty до `seconds` секунд; при quiet>0 — раньше, если настала
+        такая тишина. Во время пауз читать ОБЯЗАТЕЛЬНО: иначе буфер pty
+        переполняется и приложение блокируется в write()."""
+        end = time.time() + seconds
+        last = time.time()
+        while time.time() < end:
+            r, _, _ = select.select([self.fd], [], [], 0.05)
+            if r:
+                try:
+                    d = os.read(self.fd, 65536)
+                except OSError:
+                    return
+                if not d:
+                    return
+                # начало кадра может разрезаться между чтениями — считаем с перекрытием
+                joined = self.carry + d
+                self.frames += joined.count(FRAME_START)
+                self.carry = joined[-(len(FRAME_START) - 1):]
+                self.vt.feed(d)
+                last = time.time()
+            elif quiet and time.time() - last >= quiet:
+                return
+
+    def send(self, seq, pause=0.4):
+        """Нажать клавишу и дать приложению время ответить. Если процесс уже
+        вышел, запись в pty падает с EIO — дальнейшие проверки этого прогона
+        провалятся сами, аварийно обрывать весь скрипт не нужно."""
+        try:
+            os.write(self.fd, seq)
+        except OSError:
+            return
+        self.pump(pause)
+
+    def resize(self, rows, cols):
+        """Изменить окно: SIGWINCH → приложение перерисовывает кадр целиком,
+        так что экран заводим заново под новый размер."""
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.rows, self.cols = rows, cols
+        self.vt = VT(rows, cols)
+
+    def row(self, y):
+        return self.vt.row(y)
+
+    def editor(self, y):
+        """Левая панель строки экрана (до разделителя), без хвостовых пробелов."""
+        return self.vt.cells(y, 0, (self.cols - 1) // 2)
+
+    def alive(self):
+        try:
+            done, _ = os.waitpid(self.pid, os.WNOHANG)
+            return done == 0
+        except ChildProcessError:
+            return False
+
+    def kill(self):
+        if self.alive():
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def fresh_dir():
+    shutil.rmtree(HOME_TEST, ignore_errors=True)
+    os.makedirs(HOME_TEST)
+
+
+def open_screen(name, rows=24, cols=80):
+    s = Screen(HOME_TEST + "/" + name if name else None, rows, cols)
+    s.pump(2.0, 0.3)
+    return s
+
+
+def esc_run(results):
+    """Седьмой прогон: Esc и пакеты клавиш. Одиночный Esc ничего не значит
+    (выход — Ctrl+Q), но не должен ни съедать следующую клавишу, ни попадать
+    в текст; правка в одном пакете с Esc должна попасть на экран сразу.
+    Курсор: строка 1, за гуттером «1 » → экранная колонка 3 (с нуля: 2)."""
+    fresh_dir()
+    path = HOME_TEST + "/esc.md"
+    original = "# Esc\n\nстрока два\n\nстрока четыре\n"
+    open(path, "w").write(original)
+    s = open_screen("esc.md")
+    results["Esc: старт — курсор в первой строке за гуттером"] = (s.vt.x, s.vt.y) == (2, 0)
+
+    mark = s.frames
+    s.send(b"x\x1b", 0.6)                     # правка + Esc одним пакетом
+    results["Esc: правка одним пакетом с Esc — кадр нарисован сразу"] = (
+        s.frames > mark and s.editor(0) == "1 x# Esc"
+    )
+
+    s.send(b"\x1b", 0.3)                       # одиночный Esc: таймаут (40 мс) истёк
+    s.send(b"\x1bOB", 0.4)                     # стрелка вниз — на пустую строку 2
+    results["Esc: после одиночного Esc стрелка двигает курсор"] = (s.vt.x, s.vt.y) == (2, 1)
+
+    for _ in range(3):                         # стрелка разрезана на два чтения
+        os.write(s.fd, b"\x1b")
+        os.write(s.fd, b"[B")
+        s.pump(0.3)
+    results["Esc: стрелка, разрезанная на части, — три шага вниз, без мусора"] = (
+        s.vt.y == 4 and "OB" not in s.vt.text() and "[B" not in s.vt.text()
+    )
+
+    s.send(b"\x1bOF", 0.4)                     # End: за «строка четыре»
+    s.send(b"\x1b", 0.3)                       # одиночный Esc
+    s.send(b"Q", 0.4)                          # буква после него — набирается
+    results["Esc: после одиночного Esc буква набирается"] = (
+        s.editor(4) == "5 строка четыреQ" and (s.vt.x, s.vt.y) == (16, 4)
+    )
+
+    s.send(b"\x1b", 0.3)
+    s.send(b"\x1b[15~", 0.6)                   # F5 → просмотр
+    view = "просмотр" in s.row(23) and s.editor(0) != "1 x# Esc"
+    s.send(b"\x1b[15~", 0.6)                   # F5 → правка
+    results["Esc: после одиночного Esc F5 переключает режим"] = (
+        view and "ПРАВКА" in s.row(23) and s.editor(0) == "1 x# Esc"
+    )
+
+    s.send(b"\x13", 0.8)                       # Ctrl+S
+    s.kill()
+    expected = original.replace("# Esc", "x# Esc").replace("строка четыре", "строка четыреQ")
+    results["Esc: на диске ровно исходный текст с двумя правками"] = (
+        open(path, "rb").read() == expected.encode()
+    )
+
+
+def resize_run(results):
+    """Восьмой прогон: изменение окна и строка статуса. Перерисовка — по
+    SIGWINCH, без клавиши. Строка статуса — ровно cols клеток: хвост, который
+    не влез, терминал перенёс бы на новую строку и прокрутил экран."""
+    fresh_dir()
+    open(HOME_TEST + "/doc.md", "w").write("# Заголовок\n\nпервая строка\n")
+    open(HOME_TEST + "/other.md", "w").write("# Другой\n\nтекст\n")
+    s = open_screen("doc.md")
+    editor_w = (100 - 1) // 2
+
+    mark = s.frames
+    s.resize(30, 100)
+    s.pump(2.0, 0.3)                           # ни одной клавиши не нажимаем
+    results["resize: окно изменилось — кадр без нажатия клавиши"] = s.frames > mark
+    results["resize: разделитель панелей пересчитан (100 колонок)"] = (
+        s.vt.grid[0][editor_w] == "│" and s.editor(0) == "1 # Заголовок"
+    )
+
+    s.resize(24, 50)
+    s.pump(2.0, 0.3)
+    s.send(b"x", 0.4)                          # правка → буфер грязный
+    # строка режима не влезает: слева имя и позиция курсора, правее — что влезло
+    results["статус: узкий терминал — строка режима с имени и позиции курсора"] = (
+        s.row(23).startswith(" doc.md 1:2 ●") and display_width(s.row(23)) == 50
+    )
+    s.send(b"\x0f", 0.6)                       # Ctrl+O — диалог
+    s.send(b"\x1bOB", 0.4)                     # «..» → файл каталога (любой: буфер грязный)
+    s.send(b"\r", 0.8)                         # Enter → длинное предупреждение
+    last = s.row(23)
+    results["статус: длинное сообщение обрезано по ширину терминала"] = (
+        last.startswith(" есть несохранённые") and last.endswith("…")
+        and display_width(last) == 50
+    )
+    # диалог занимает строки 4–21, первая и предпоследняя строки экрана — панели
+    results["статус: экран не прокрутился — первая строка на месте"] = (
+        s.editor(0) == "1 x# Заголовок" and s.vt.grid[22][(50 - 1) // 2] == "│"
+    )
+
+    s.resize(3, 10)                            # меньше минимума (6×20)
+    s.pump(1.0)
+    results["resize: сжатие до 3×10 — редактор жив"] = s.alive()
+    s.resize(24, 80)
+    s.pump(2.0, 0.3)
+    results["resize: возврат размера — кадр и текст на месте"] = (
+        s.editor(0) == "1 x# Заголовок" and s.vt.grid[0][(80 - 1) // 2] == "│"
+    )
+
+    s.send(b"\x0f", 0.6)                       # закрыть диалог
+    s.send(b"y", 0.5)                          # правка: сообщение статуса сброшено
+    results["статус: после правки вместо сообщения — строка режима"] = (
+        s.row(23).startswith(" doc.md 1:3 ● │ ПРАВКА") and "несохранённых" not in s.row(23)
+    )
+    s.kill()
+
+
+def cursor_run(results):
+    """Девятый прогон: курсор в КЛЕТКАХ. Таб добивается до стопки, широкие
+    символы (эмодзи, CJK) занимают две клетки — иначе курсор встаёт левее
+    текста и правка попадает не туда."""
+    fresh_dir()
+    open(HOME_TEST + "/cells.md", "w").write("a\tb\nмир\n")
+    s = open_screen("cells.md")
+    results["курсор: таб показан до 4-колоночной стопки"] = s.editor(0) == "1 a   b"
+    s.send(b"\x1bOC" * 3, 0.6)                 # вправо за «b»
+    results["курсор: за «b» после таба — экранная колонка 8"] = (s.vt.x, s.vt.y) == (7, 0)
+    s.send(b"\x1bOB", 0.4)                     # вниз: в «мир» та же колонка 3
+    results["курсор: кириллица — клетка на символ"] = (s.vt.x, s.vt.y) == (5, 1)
+    s.send("🙂".encode(), 0.4)
+    results["курсор: эмодзи сдвинул курсор на 2 клетки"] = (s.vt.x, s.vt.y) == (7, 1)
+    s.send("мир".encode(), 0.4)
+    s.send("世界".encode(), 0.4)
+    results["курсор: CJK — по 2 клетки на иероглиф"] = (s.vt.x, s.vt.y) == (14, 1)
+    results["курсор: широкие символы показаны в панели"] = s.editor(1) == "2 мир🙂мир世界"
+    s.kill()
+
+
+def crlf_run(results):
+    """Десятый прогон: файл с CRLF. «\r» не должен ни показываться в панели
+    обозначением управляющего символа, ни добавлять строку — и концовки
+    строк сохраняются при записи."""
+    fresh_dir()
+    path = HOME_TEST + "/crlf.md"
+    open(path, "wb").write("# CRLF\r\n\r\nстрока два\r\n".encode())
+    s = open_screen("crlf.md")
+    results["CRLF: строки на своих местах, без «^M»"] = (
+        s.editor(0) == "1 # CRLF" and s.editor(1) == "2"
+        and s.editor(2) == "3 строка два" and "^M" not in s.vt.text()
+    )
+    s.send(b"\x1bOB" * 2, 0.5)                 # на «строка два»
+    s.send(b"\x1bOF", 0.4)                     # в конец
+    s.send(b"x", 0.4)
+    s.send(b"\x13", 0.8)                       # Ctrl+S
+    s.kill()
+    results["CRLF: записан с теми же концовками строк"] = (
+        open(path, "rb").read() == "# CRLF\r\n\r\nстрока дваx\r\n".encode()
+    )
+
+
 def main():
+    if not os.path.exists(BIN):
+        print("нет бинарника:", BIN)
+        return 1
     shutil.rmtree(HOME_TEST, ignore_errors=True)
     os.makedirs(HOME_TEST)
     path = HOME_TEST + "/doc.md"
@@ -341,10 +609,17 @@ def main():
     except OSError:
         pass
 
+    # прогоны по экрану (dev/vt.py)
+    esc_run(results)
+    resize_run(results)
+    cursor_run(results)
+    crlf_run(results)
+
     ok = True
     for name, res in results.items():
         print(("PASS " if res else "FAIL ") + name)
         ok = ok and res
+    print("%d/%d" % (sum(results.values()), len(results)))
     if not ok:
         try:
             print("--- frame5 хвост ---")

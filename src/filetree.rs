@@ -1,4 +1,5 @@
-//! Файловое дерево для Ctrl+O в TUI: ленивая и ограниченная загрузка,
+//! Файловое дерево для Ctrl+O в TUI: загрузка с ограничениями (всё дерево
+//! строится сразу, но не больше MAX_NODES узлов и не глубже MAX_DEPTH),
 //! фильтр по имени файла (по умолчанию подставляется «.md»), visible rows.
 //!
 //! Правила, чтобы дерево не съедало диск:
@@ -48,16 +49,16 @@ pub struct FileTree {
 
 impl FileTree {
     /// Построить дерево из каталога (без точечных каталогов, с ограничениями).
-    pub fn build(dir: &Path) -> Result<Self, String> {
+    pub fn build(dir: &Path) -> Self {
         let mut nodes_built = 0usize;
         let root_children = build_children(dir, 1, &mut nodes_built);
-        Ok(Self {
+        Self {
             root: dir.to_path_buf(),
             root_children,
             filter: String::new(),
             selected: 0,
             nodes_built,
-        })
+        }
     }
 
     /// Корень поднят на уровень выше.
@@ -67,11 +68,8 @@ impl FileTree {
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| "выше некуда".to_string())?;
-        let fresh = Self::build(&parent)?;
-        self.root = fresh.root;
-        self.root_children = fresh.root_children;
-        self.nodes_built = fresh.nodes_built;
-        self.selected = 0;
+        // фильтр не переносится: новое дерево раскрывается в ручном режиме
+        *self = Self::build(&parent);
         Ok(())
     }
 
@@ -93,11 +91,10 @@ impl FileTree {
     }
 
     /// Раскрыт ли каталог (с учётом режима фильтра).
-    fn expanded(&self, node: &Node, depth: usize) -> bool {
+    fn expanded(&self, node: &Node) -> bool {
         if !self.filter.is_empty() {
             return self.subtree_has_match(node);
         }
-        let _ = depth;
         node.expanded
     }
 
@@ -140,7 +137,7 @@ impl FileTree {
             depth,
             up: false,
         });
-        if node.is_dir && self.expanded(node, depth) {
+        if node.is_dir && self.expanded(node) {
             for c in &node.children {
                 self.emit(c, depth + 1, rows);
             }
@@ -346,7 +343,7 @@ mod tests {
     #[test]
     fn build_skips_hidden_and_node_modules() {
         let base = fixture("skip");
-        let t = FileTree::build(&base).unwrap();
+        let t = FileTree::build(&base);
         let names: Vec<String> = t
             .rows()
             .iter()
@@ -364,7 +361,7 @@ mod tests {
     #[test]
     fn dirs_first_sorted() {
         let base = fixture("sort");
-        let t = FileTree::build(&base).unwrap();
+        let t = FileTree::build(&base);
         let names: Vec<String> = t
             .rows()
             .iter()
@@ -380,7 +377,7 @@ mod tests {
     #[test]
     fn manual_expand_and_activate() {
         let base = fixture("expand");
-        let mut t = FileTree::build(&base).unwrap();
+        let mut t = FileTree::build(&base);
         // раскрываем notes: ищем строку каталога и жмём activate
         let pos = t.rows().iter().position(|r| r.name == "notes").unwrap();
         t.selected = pos;
@@ -403,7 +400,7 @@ mod tests {
     #[test]
     fn filter_auto_expands_and_hides() {
         let base = fixture("filter");
-        let mut t = FileTree::build(&base).unwrap();
+        let mut t = FileTree::build(&base);
         t.set_filter(".md");
         let names: Vec<String> = t
             .rows()
@@ -431,7 +428,7 @@ mod tests {
     #[test]
     fn selection_moves_within_rows() {
         let base = fixture("select");
-        let mut t = FileTree::build(&base).unwrap();
+        let mut t = FileTree::build(&base);
         let n = t.rows().len();
         t.move_end();
         assert_eq!(t.selected, n - 1);
@@ -447,7 +444,7 @@ mod tests {
     #[test]
     fn filter_pop_and_push_case_insensitive() {
         let base = fixture("case");
-        let mut t = FileTree::build(&base).unwrap();
+        let mut t = FileTree::build(&base);
         for c in ".MD".chars() {
             t.filter_push(c);
         }
@@ -463,7 +460,7 @@ mod tests {
     #[test]
     fn root_up_walks_to_parent() {
         let base = fixture("rootup");
-        let mut t = FileTree::build(&base.join("notes")).unwrap();
+        let mut t = FileTree::build(&base.join("notes"));
         // первая строка — «..»
         assert!(t.rows()[0].up);
         t.selected = 0;

@@ -5,16 +5,20 @@
 сообщения и коды выхода, и что обычные режимы при этом не сломаны.
 
 Запуск: python3 -I dev/non-tty-e2e.py
+        (тестирует установленный бинарник; MD2ANSI_BIN — свежая сборка)
 """
 import os
 import pty
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-BIN = os.path.expanduser("~/.local/bin/md2ansi")
+# путь абсолютный: прогон с относительным путём запускает бинарник из другого cwd
+BIN = os.path.abspath(os.environ.get("MD2ANSI_BIN") or os.path.expanduser("~/.local/bin/md2ansi"))
 
 results = {}
 
@@ -34,17 +38,16 @@ def run(args, stdin_mode="inherit", cwd=None):
         timeout=10,
     )
     if stdin_mode == "devnull":
-        kwargs["stdin"] = open(os.devnull, "rb")
+        kwargs["stdin"] = subprocess.DEVNULL
     elif stdin_mode == "empty":
         kwargs["input"] = b""  # stdin=PIPE + сразу EOF
     p = subprocess.run(**kwargs)
-    if "stdin" in kwargs and kwargs["stdin"]:
-        kwargs["stdin"].close()
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
 def run_pty_stdout(args, stdin_devnull=True, cwd=None):
-    """stdout — pty (терминал), stdin — /dev/null. Возвращает (код, текст)."""
+    """stdout — pty (терминал), stdin — /dev/null. Возвращает (код, текст);
+    код -1 — процесс не вышел сам за отведённое время и был убит."""
     pid, fd = pty.fork()
     if pid == 0:
         if cwd:
@@ -56,37 +59,50 @@ def run_pty_stdout(args, stdin_devnull=True, cwd=None):
         os.execvp(BIN, [BIN] + args)
     buf = bytearray()
     end = time.time() + 2.0
+    closed = False  # процесс закрыл pty (EIO/EOF) — значит, выходит
     while time.time() < end:
         r, _, _ = select.select([fd], [], [], 0.05)
         if r:
             try:
                 d = os.read(fd, 65536)
             except OSError:
+                closed = True
                 break
             if not d:
+                closed = True
                 break
             buf.extend(d)
-    alive = True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        alive = False
-    if alive:
+    # Код выхода — только от waitpid: os.kill(pid, 0) на зомби «успешен», и
+    # вышедший процесс выглядел бы живым. И не сразу после EIO: процесс
+    # закрывает pty раньше, чем становится зомби, и один waitpid(WNOHANG)
+    # вслепую (гонка ~1 из 400 запусков) убивал его SIGKILL'ом — код -1.
+    code = -1
+    reaped = False
+    deadline = time.time() + (5.0 if closed else 0.0)
+    while time.time() < deadline:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            code = os.waitstatus_to_exitcode(status)
+            reaped = True
+            break
+        time.sleep(0.005)
+    if not reaped:
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, signal.SIGKILL)  # так и не вышел (завис)
+        except ProcessLookupError:
+            pass
+        try:
             os.waitpid(pid, 0)
-        except (ProcessLookupError, ChildProcessError):
+        except ChildProcessError:
             pass
     os.close(fd)
-    return 1 if alive else 0, bytes(buf).decode("utf-8", "replace")
-
-
-import select
-import signal
-import time
+    return code, bytes(buf).decode("utf-8", "replace")
 
 
 def main():
+    if not os.path.exists(BIN):
+        print("нет бинарника:", BIN)
+        return 1
     tmp = tempfile.mkdtemp(prefix="md2ansi-nontty-")
     doc = os.path.join(tmp, "doc.md")
     open(doc, "w").write("# Привет\n\nтекст\n")
@@ -98,12 +114,14 @@ def main():
     check("--tui </dev/null: exit 1", code == 1)
     check("--tui </dev/null: сообщение про stdin", "stdin" in msg and "терминал" in msg)
     check("--tui </dev/null: нет крипто-«stty»", "stty" not in msg)
+    check("--tui </dev/null: сообщение без сдвоенных пробелов", "  " not in msg.strip())
 
     # 2) stdout перенаправлен (пайп/mc %view) — stdout-сообщение
     code, out, err = run(["--tui", doc])
     msg = (out + err).replace("\r", "")
     check("--tui | пайп: exit 1", code == 1)
     check("--tui | пайп: сообщение про stdout", "stdout" in msg and "терминал" in msg)
+    check("--tui | пайп: сообщение без сдвоенных пробелов", "  " not in msg.strip())
 
     # 3) обычные режимы без tty работают как раньше
     code, out, _ = run([doc])
@@ -121,6 +139,7 @@ def main():
 
     shutil.rmtree(tmp, ignore_errors=True)
     ok = all(results.values())
+    print("%d/%d" % (sum(results.values()), len(results)))
     return 0 if ok else 1
 
 
