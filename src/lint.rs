@@ -61,13 +61,13 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
     let normalized = normalize_eol(text);
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut issues = Vec::new();
-    let unclosed_fence = !mask.unclosed.is_empty();
 
-    // формулы: где что — знает парсер, здесь сводка по строкам отчёта
-    let unclosed_math: HashSet<usize> = mask
+    // формулы: где что — знает парсер, здесь сводка по строкам отчёта;
+    // открыта `\[` — закрывающая в сообщении и автофиксе та же, что открывала
+    let unclosed_math: HashMap<usize, bool> = mask
         .unclosed_math
         .iter()
-        .map(|&(open, _)| open + 1)
+        .map(|&(open, _)| (open + 1, lines.get(open).is_some_and(|l| l.contains("\\["))))
         .collect();
     let (math_ticks, math_open_end) = inline_math_lines(mask);
     // строка → почему не закрылись `$`, не похожие на цену
@@ -90,11 +90,16 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
                 fixable: false,
             });
         }
-        if unclosed_math.contains(&ln) {
+        if let Some(&bracket) = unclosed_math.get(&ln) {
             issues.push(LintIssue {
                 line: ln,
                 warn: false,
-                msg: "Незакрытый блок формулы ($$)".to_string(),
+                msg: if bracket {
+                    "Незакрытый блок формулы (\\[)"
+                } else {
+                    "Незакрытый блок формулы ($$)"
+                }
+                .to_string(),
                 fixable: true,
             });
         }
@@ -154,9 +159,11 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
             }
         }
     }
-    if unclosed_fence {
+    // строка открывателя, как у незакрытого блока формулы: `lines.len()` при
+    // хвостовом переводе строки указывал на строку, которой в файле нет
+    for &open in &mask.unclosed {
         issues.push(LintIssue {
-            line: lines.len(),
+            line: open + 1,
             warn: false,
             msg: "Незакрытый блок кода".to_string(),
             fixable: true,
@@ -207,12 +214,14 @@ fn dollar_msg(reasons: &[Unpaired]) -> &'static str {
     }
 }
 
-/// Что инлайн-формулы заняли на строках документа: строка → кавычки внутри
-/// формул (все и без пар `\X`) и строки, кончающиеся внутри формулы.
+/// Что дословные инлайн-зоны заняли на строках документа: строка → кавычки
+/// внутри формул и код-спанов (все и без пар `\X`) и строки, кончающиеся
+/// внутри такой зоны.
 fn inline_math_lines(mask: &Mask) -> (HashMap<usize, (usize, usize)>, HashSet<usize>) {
     let mut ticks: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut open_end = HashSet::new();
-    for m in &mask.inline_math {
+    // формулы и код-спаны считаются одинаково: их кавычки — содержимое
+    for m in mask.inline_math.iter().chain(&mask.inline_code) {
         ticks
             .entry(m.line)
             .and_modify(|t| *t = (t.0 + m.ticks, t.1 + m.ticks_plain))
@@ -224,20 +233,19 @@ fn inline_math_lines(mask: &Mask) -> (HashMap<usize, (usize, usize)>, HashSet<us
     (ticks, open_end)
 }
 
-/// Удаление пар «\ любой символ» (JS \\.) — байтово достаточно:
-/// после пары остаются только символы, среди которых считаем кавычки.
+/// Удаление пар «\ любой символ» (JS `\\.`): после пары остаются только символы,
+/// среди которых считаем кавычки. Шаг — по символам, а не по байтам: байтовый
+/// шаг вставал в середину двухбайтового символа и паниковал на `\ж`.
 pub(crate) fn strip_escape_pairs(l: &str) -> String {
-    let b = l.as_bytes();
     let mut out = String::with_capacity(l.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
+    let mut it = l.chars().peekable();
+    while let Some(c) = it.next() {
+        // одиночный хвостовой слеш остаётся: пары у него нет
+        if c == '\\' && it.peek().is_some() {
+            it.next();
             continue;
         }
-        let ch = l[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push(c);
     }
     out
 }
@@ -356,10 +364,26 @@ mod tests {
         let is = issues("```js\n  #нет   \n```\nтекст  ");
         // строка 2 внутри забора — не проверяется
         assert!(is.iter().all(|i| i.line != 2));
+        // незакрытый забор — на строке открывателя: раньше был `lines.len()`,
+        // то есть при хвостовом \n — строка, которой в файле нет
         let is2 = issues("```js\nнезакрыт");
         assert_eq!(is2.len(), 1);
-        assert_eq!(is2[0].line, 2, "незакрытый забор — на последней строке");
+        assert_eq!(is2[0].line, 1, "незакрытый забор — на строке открывателя");
         assert!(!is2[0].warn);
+        let is3 = issues("```js\nкод\n");
+        assert_eq!(is3.len(), 1);
+        assert_eq!(is3[0].line, 1, "хвостовой \\n не сдвигает номер строки");
+    }
+
+    #[test]
+    fn unclosed_fence_line_in_containers() {
+        // в цитате и в пункте списка — та же строка документа
+        let lns = |t: &str| issues(t).iter().map(|i| i.line).collect::<Vec<_>>();
+        assert_eq!(lns("x\n\n> ```\n> код\n"), vec![3]);
+        assert_eq!(lns("- ```\n  код\n"), vec![1]);
+        assert_eq!(lns("x\n\n- a\n  ```\n  код\n"), vec![4]);
+        // два незакрытых забора в разных контейнерах — две находки
+        assert_eq!(lns("> ```\n> a\n\n~~~\nb\n"), vec![1, 4]);
     }
 
     #[test]
@@ -387,6 +411,30 @@ mod tests {
         let is = issues("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 |");
         let warns: Vec<usize> = is.iter().filter(|i| i.warn).map(|i| i.line).collect();
         assert_eq!(warns, vec![3], "короткая строка таблицы");
+    }
+
+    /// Байтовый шаг в `strip_escape_pairs` вставал в середину двухбайтового
+    /// символа: `a\жb` роняло --lint, `$a\ж$` — даже обычный рендер.
+    #[test]
+    fn strip_escape_pairs_survives_multibyte() {
+        assert_eq!(strip_escape_pairs("a\\ж`b"), "a`b");
+        assert_eq!(strip_escape_pairs("a\\"), "a\\", "хвостовой слеш остаётся");
+        assert_eq!(strip_escape_pairs("\\`x"), "x");
+        assert_eq!(strip_escape_pairs("ж\\⌘`"), "ж`");
+    }
+
+    /// Код-спан, пересекающий строки, — законная разметка: его кавычки линтер
+    /// не считает, а хвостовой пробел на стыке — содержимое кода.
+    #[test]
+    fn multiline_code_span_is_not_odd() {
+        assert!(issues("пример:\n`a\nb` конец\n").is_empty());
+        assert!(issues("`a + \nb` и `c`\n").is_empty());
+        assert!(issues("> `a\n> b`\n").is_empty(), "в цитате");
+        assert!(issues("| `a\n| b` |\n").is_empty(), "в абзаце таблицы");
+        // однострочный незакрытый спан — по-прежнему находка
+        assert_eq!(issues("a `b\n").len(), 1);
+        // и лишняя кавычка рядом с многострочным спаном тоже видна
+        assert_eq!(issues("`a\nb` c `d\n").len(), 1);
     }
 
     #[test]
@@ -458,12 +506,37 @@ mod tests {
         // закрытый блок — находок нет
         assert!(issues("$$\nx #нет `\n$$\n").is_empty());
         assert!(issues("$$x #нет `$$\n").is_empty(), "однострочный блок");
-        // `$$` с текстом, не закрытый на строке, — не блок: строка остаётся
-        // абзацем с непарным инлайн-`$$`, а следующая `$$` открывает блок
-        let is = issues("$$x = 1\n$$\n");
+        // закрытая пара, пересёкшая строки: одинокая `$$` закрывает её, а не
+        // открывает блок — находок нет, кавычка внутри не считается
+        assert!(issues("$$x = 1 #нет `\n$$\n").is_empty());
+        assert!(issues("$$ x #нет `\n y $$\n").is_empty());
+        // `$$` с текстом, не закрытый на строке, и без закрывающей дальше —
+        // не блок: строка остаётся абзацем с непарным инлайн-`$$`, а одинокая
+        // `$$` после пустой строки открывает незакрытый блок
+        let is = issues("$$x = 1\n\n$$\n");
         assert_eq!(
             is.iter().map(|i| (i.line, i.warn)).collect::<Vec<_>>(),
-            vec![(1, true), (2, false)]
+            vec![(1, true), (3, false)]
+        );
+    }
+
+    #[test]
+    fn bracket_math_in_lint() {
+        // незакрытый блок `\[` — error с его же разделителем
+        let is = issues("x\n\\[\ny #нет `\n");
+        assert_eq!(is.len(), 1, "{is:?}");
+        assert_eq!((is[0].line, is[0].warn, is[0].fixable), (2, false, true));
+        assert_eq!(is[0].msg, "Незакрытый блок формулы (\\[)");
+        // закрытый блок и инлайн-формула — находок нет: кавычки внутри — содержимое
+        assert!(issues("\\[x #нет `\n\\]\n").is_empty());
+        assert!(issues("a \\(x #нет `\\) b\n").is_empty());
+        // незакрытая инлайн-скобка — просто экранирование: линтер молчит,
+        // иначе ругался бы на `\[не ссылка](/адрес)`
+        assert!(issues("\\(x + y\n").is_empty());
+        assert!(issues("\\[не ссылка](/адрес)\n").is_empty());
+        assert!(
+            issues("\\[x = 1\n").is_empty(),
+            "без закрывающей на строке — не блок"
         );
     }
 
@@ -685,11 +758,15 @@ impl FixLines {
 
 /// Закрывающая строка незакрытого блока формулы: контейнерный префикс
 /// строки-открывателя, в котором маркеры цитат сохранены, а остальное
-/// (отступ, маркер списка) заменено пробелами той же ширины. `$$` встаёт
-/// в ту же колонку, что и у открывателя, и принадлежит тому же контейнеру
-/// (у цитаты — с её маркерами, у пункта списка — с отступом содержимого).
+/// (отступ, маркер списка) заменено пробелами той же ширины. `$$` (или `\]`
+/// у блока, открытого `\[`) встаёт в ту же колонку, что и у открывателя, и
+/// принадлежит тому же контейнеру (у цитаты — с её маркерами, у пункта
+/// списка — с отступом содержимого).
 fn math_closer(opener: &str) -> String {
-    let at = opener.rfind("$$").unwrap_or(0);
+    let (at, close) = match opener.rfind("\\[") {
+        Some(at) => (at, "\\]"),
+        None => (opener.rfind("$$").unwrap_or(0), "$$"),
+    };
     let mut out = String::new();
     let mut col = 0usize;
     let mut after_quote = false;
@@ -717,7 +794,7 @@ fn math_closer(opener: &str) -> String {
             }
         }
     }
-    out.push_str("$$");
+    out.push_str(close);
     out
 }
 
@@ -950,6 +1027,20 @@ mod fix_tests {
         assert_eq!(fix("#нет\rтекст   \r"), "# нет\rтекст  \r");
     }
 
+    /// Многострочный код-спан — законная разметка: автофикс его не трогает
+    /// (раньше `--fix --write` дописывал кавычки и менял смысл документа).
+    #[test]
+    fn multiline_code_span_is_verbatim() {
+        let text = "пример:\n`a\nb` конец\n";
+        assert_eq!(fix(text), text);
+        assert_eq!(fix("`a + \nb`\n"), "`a + \nb`\n");
+        assert_eq!(fix("> `a\n> b`\n"), "> `a\n> b`\n");
+        // хвостовой пробел на стыке строк спана — содержимое кода
+        assert_eq!(fix("`a   \nb`\n"), "`a   \nb`\n");
+        // незакрытый однострочный — добирается, как и раньше
+        assert_eq!(fix("a `b\n"), "a `b`\n");
+    }
+
     #[test]
     fn inline_math_is_verbatim() {
         // кавычка внутри формулы не добирается, хвостовой пробел на стыке
@@ -994,6 +1085,12 @@ mod fix_tests {
         assert_eq!(fix("$$\nx\n\n\n"), "$$\nx\n$$\n\n\n");
         // `$$` с текстом без закрывающей на строке — не блок, остаётся текстом
         assert_eq!(fix("$$x"), "$$x");
+        // блок, открытый `\[`, закрывается `\]` — с тем же префиксом контейнера
+        assert_eq!(fix("\\[\nx\n\n\n"), "\\[\nx\n\\]\n\n\n");
+        assert_eq!(fix("> \\[\n> x"), "> \\[\n> x\n> \\]");
+        assert_eq!(fix("- \\[\n  x #нет"), "- \\[\n  x #нет\n  \\]");
+        assert_eq!(fix("\\[\r\nx\r\n"), "\\[\r\nx\r\n\\]\r\n");
+        assert_eq!(fix("\\[x = 1"), "\\[x = 1", "не блок — не чинится");
     }
 
     #[test]

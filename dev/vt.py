@@ -11,14 +11,43 @@
 когда на экране — мусор (так прежний mc-e2e не заметил «.[1;38;2;…m»).
 """
 
+import os
+import re
+
+_WIDTH_RS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                         "src", "width.rs")
+
+
+def _ranges(name):
+    """Диапазоны кодовых точек из src/width.rs.
+
+    Таблица ширины одна на рендер и на этот эмулятор: отдельный набор
+    разъезжался с width.rs (〈, 〉 и U+1FA95 считались в клетку, а рендер ставил
+    две) — и сверка экрана в e2e показывала сдвиг, которого нет.
+    """
+    with open(_WIDTH_RS, encoding="utf-8") as f:
+        src = f.read()
+    m = re.search(r"const %s: &\[\(u32, u32\)\] = &\[(.*?)\];" % name, src, re.S)
+    if not m:
+        raise SystemExit("vt.py: в %s не найдена таблица %s" % (_WIDTH_RS, name))
+    return [(int(lo, 16), int(hi, 16))
+            for lo, hi in re.findall(r"\(0x([0-9A-Fa-f]+), 0x([0-9A-Fa-f]+)\)", m.group(1))]
+
+
+ZERO_WIDTH = _ranges("ZERO_WIDTH")
+WIDE = _ranges("WIDE")
+
 
 def cell_width(ch):
-    """Клетки, которые символ занимает на экране: 2 для широких, иначе 1."""
+    """Клетки, которые символ занимает на экране — по таблицам src/width.rs."""
     cp = ord(ch[0]) if ch else 0
-    wide = (0x1100 <= cp <= 0x115F or 0x2E80 <= cp <= 0xA4CF or 0xAC00 <= cp <= 0xD7A3
-            or 0xF900 <= cp <= 0xFAFF or 0xFE30 <= cp <= 0xFE6F or 0xFF00 <= cp <= 0xFF60
-            or 0xFFE0 <= cp <= 0xFFE6 or 0x1F300 <= cp <= 0x1F64F or 0x1F900 <= cp <= 0x1F9FF)
-    return 2 if wide else 1
+    if cp < 0x20 or cp == 0x7F:
+        return 0
+    if cp < 0x7F:
+        return 1
+    if any(lo <= cp <= hi for lo, hi in ZERO_WIDTH):
+        return 0
+    return 2 if any(lo <= cp <= hi for lo, hi in WIDE) else 1
 
 
 def display_width(s):
@@ -43,6 +72,12 @@ class VT:
 
     def put(self, ch):
         w = cell_width(ch)
+        if w == 0:
+            # нулевая ширина (объединяющие) места не занимает: знак дописывается
+            # к предыдущей клетке, а не ложится в следующую и не съедает её
+            if self.x > 0:
+                self.grid[self.y][self.x - 1] += ch
+            return
         if self.x + w > self.cols:  # после последней колонки (или широкому тесно)
             self.x = 0
             self.y += 1

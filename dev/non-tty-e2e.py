@@ -141,7 +141,9 @@ def main():
     # 5) формулы: закрывающий `$` — первая же серия после открывающего.
     #    Формула, не закрывшаяся на своём долларе, не проглатывает цены,
     #    соседний текст и следующую формулу; линтер объясняет, почему формула
-    #    «с пробелом» не распознана; --fix не заглядывает внутрь формулы
+    #    «с пробелом» не распознана; --fix не заглядывает внутрь формулы.
+    #    По умолчанию формула нарисована (обычный текст без цвета кода);
+    #    --math=source — исходник LaTeX как есть, цветом инлайн-кода
     doc = os.path.join(tmp, "math.md")
     source = (
         "Цена $5 и $10, а формула $x + y$ здесь.\n"
@@ -152,15 +154,129 @@ def main():
     )
     open(doc, "w").write(source)
     code, out, _ = run(["--color=always", "--no-wrap", doc])
-    # стилизованный отрезок — текст от открывающей SGR до следующей
-    styled = re.findall(r"\x1b\[[0-9;]*m([^\x1b]*)", out)
-    check("формула: цветом выделена только формула, не цены и текст вокруг",
-          code == 0 and "$x + y$" in styled and all("и $10" not in part for part in styled))
+    check("формула нарисована: без разделителей, без цвета кода, в одну строку",
+          code == 0 and "\x1b" not in out and "формула x + y здесь.\n" in out, repr(out))
     code, out, _ = run(["--lint", doc])
     check("линтер: формула с пробелом перед закрывающим `$` — сказано почему",
           code == 0 and out == "строка 3: [warn] Формула не распознана: перед закрывающим `$` стоит пробел\n")
     code, out, _ = run(["--fix", doc])
     check("--fix: кавычка внутри формулы не добирается", code == 0 and out == source)
+    # --math=source: исходник как есть, цветом инлайн-кода
+    flags = ["--color=always", "--no-wrap"]
+    code, out, _ = run(flags + ["--math=source", doc])
+    # стилизованный отрезок — текст от открывающей SGR до следующей
+    styled = re.findall(r"\x1b\[[0-9;]*m([^\x1b]*)", out)
+    check("формула: цветом выделена только формула, не цены и текст вокруг",
+          code == 0 and "$x + y$" in styled and all("и $10" not in part for part in styled))
+    check("--math=source: исходник дословно (и через «=», и отдельным словом)",
+          code == 0 and "$x + y$" in out and "$a`b$" in out
+          and run(flags + ["--math", "source", doc])[1] == out)
+    code, _, err = run(["--math=foo", doc])
+    check("--math: неизвестный режим — ошибка использования",
+          code == 1 and "--math" in err, repr(err))
+    # выключная формула: картинка построчно по центру; исходник — блок с отступом
+    doc = os.path.join(tmp, "display.md")
+    open(doc, "w").write("до\n\n$$\n\\frac{a+b}{c}\n$$\n")
+    code, out, _ = run(["--width", "20", doc])
+    check("выключная формула: дробь с чертой, по центру строки",
+          code == 0 and out == "до\n\n       a + b\n      ───────\n         c\n", repr(out))
+    code, out, _ = run(["--width", "20", "--math=source", doc])
+    check("выключная формула с --math=source: блок исходника с отступом",
+          code == 0 and out == "до\n\n    \\frac{a+b}{c}\n", repr(out))
+
+    # 6) индексы: у всего индекса есть знаки Unicode — он знаками (b₁, yᵢ),
+    #    хоть одного нет — запись `^`/`_` целиком (w^q); --ascii-indices —
+    #    всегда запись, для шрифтов без знаков ⁴ и ᵢ. Выключная формула
+    #    при этом остаётся картинкой: степень над базой, индекс под ней
+    doc = os.path.join(tmp, "indices.md")
+    open(doc, "w").write("Длина $w^{q}$, ширина $b_1$, высота $y_i$.\n\n$$\nx_i^2\n$$\n")
+    code, out, _ = run(["--width", "20", doc])
+    check("индексы: глиф есть — знак, нет — запись",
+          code == 0 and out == "Длина w^q, ширина\nb₁, высота yᵢ.\n\n        xᵢ²\n", repr(out))
+    code, out, _ = run(["--width", "20", "--ascii-indices", doc])
+    check("--ascii-indices: всегда x^2 и y_1, выключная формула — картинка",
+          code == 0 and out == "Длина w^q, ширина\nb_1, высота y_i.\n\n          2\n        x\n          i\n",
+          repr(out))
+
+    # 7) запись LaTeX: \(…\) — инлайн, \[…\] — блок; скобка с пробелом и
+    #    литеральные скобки вокруг ссылки — текст; незакрытый \[ — линтер
+    #    и автофикс ставят \]
+    doc = os.path.join(tmp, "latex.md")
+    open(doc, "w").write(
+        "Значение \\(x^2 + y_1\\) здесь.\n"
+        "\n"
+        "\\[\n\\frac{a+b}{c}\n\\]\n"
+        "\n"
+        "Не формула: \\( x\\) и \\[x\\](y).\n"
+    )
+    code, out, _ = run(["--width", "20", doc])
+    check("запись LaTeX: инлайн-формула нарисована строкой",
+          code == 0 and out.startswith("Значение x² + y₁\nздесь.\n"), repr(out))
+    check("запись LaTeX: блок \\[ … \\] — картинка по центру",
+          "       a + b\n      ───────\n         c\n" in out, repr(out))
+    check("запись LaTeX: пробел после скобки и скобки ссылки — текст",
+          out.endswith("Не формула: ( x) и\n[x](y).\n"), repr(out))
+    doc = os.path.join(tmp, "unclosed-bracket.md")
+    open(doc, "w").write("\\[\nx\n")
+    code, out, _ = run(["--lint", doc])
+    check("линтер: незакрытый блок \\[ — error",
+          code == 1 and out == "строка 1: [error] Незакрытый блок формулы (\\[)\n", repr(out))
+    code, out, _ = run(["--fix", doc])
+    check("--fix: незакрытому \\[ дописывается \\]",
+          code == 0 and out == "\\[\nx\n\\]\n", repr(out))
+
+    # 8) пробелы внутри выключных пар — симметрично для \[…\] и $$…$$: на
+    #    отдельной строке — картинка, в абзаце с текстом — строкой. Инлайн в
+    #    скобках — только вплотную; якорь ссылки действует и при пробелах
+    doc = os.path.join(tmp, "spaced.md")
+    picture = "       a + b\n      ───────\n         c\n"
+    open(doc, "w").write("Энергия \\[ E = mc^2 \\] и импульс $$ p = mv $$ в тексте.\n")
+    code, out, _ = run(["--no-wrap", doc])
+    check("выключная пара с пробелами в абзаце — строкой: и \\[…\\], и $$…$$",
+          code == 0 and out == "Энергия E = mc² и импульс p = mv в тексте.\n", repr(out))
+    open(doc, "w").write("до\n\n\\[ \\frac{a+b}{c} \\]\n\n$$ \\frac{a+b}{c} $$\n")
+    code, out, _ = run(["--width", "20", doc])
+    check("выключная пара с пробелами на отдельной строке — картинка, оба вида",
+          code == 0 and out == "до\n\n" + picture + "\n" + picture, repr(out))
+    open(doc, "w").write("\\[ \\frac{a+b}{c}\n\\]\n")
+    code, out, _ = run(["--width", "20", doc])
+    check("блок \\[…\\]: формула на строке открывателя, закрывающая — на следующей",
+          code == 0 and out == picture, repr(out))
+    open(doc, "w").write("Не формула: \\( x \\) и \\[ x \\](y).\n")
+    code, out, _ = run(["--no-wrap", doc])
+    check("с пробелом после \\( и скобки ссылки — текст, как и без пробелов внутри",
+          code == 0 and out == "Не формула: ( x ) и [ x ](y).\n", repr(out))
+    open(doc, "w").write("a $$ $$ b\n\nЦена $$ за штуку\n")
+    code, out, _ = run(["--lint", doc])
+    check("линтер: пустая пара $$ $$ молчит, одиночный $$ с пробелом без пары — warn",
+          code == 0 and out == "строка 3: [warn] Незакрытый разделитель формулы ($)\n", repr(out))
+
+    # 9) закрытая пара, пересёкшая строки абзаца, — блок, и абзац рвётся
+    #    вокруг неё; доллары и скобки ведут себя одинаково. Незакрытая —
+    #    как в 0.7.0
+    open(doc, "w").write("до\n\n$$\\frac{a+b}{c}\n$$\n\nпосле\n")
+    code, out, _ = run(["--width", "20", doc])
+    check("пара $$ с формулой на строке открывателя — блок, как \\[…\\]",
+          code == 0 and out == "до\n\n" + picture + "\nпосле\n", repr(out))
+    open(doc, "w").write("До.\n$$ x\n y $$\nПосле.\n")
+    code, out, _ = run(["--width", "20", doc])
+    check("пара $$ на нескольких строках внутри абзаца — блок, абзац разорван",
+          code == 0 and out == "До.\n\n         xy\n\nПосле.\n", repr(out))
+    code, out, _ = run(["--width", "20", "--math=source", doc])
+    check("--math=source: такая пара — блок исходника с отступом, без $$",
+          code == 0 and out == "До.\n\n    x\n    y\n\nПосле.\n", repr(out))
+    open(doc, "w").write("$$x$$ текст $$y$$\n")
+    code, out, _ = run(["--no-wrap", doc])
+    check("две пары $$…$$ в одной строке с текстом — две инлайн-формулы",
+          code == 0 and out == "x текст y\n", repr(out))
+    open(doc, "w").write("$$x = 1\n$$\n")
+    code, out, _ = run(["--lint", doc])
+    check("линтер: закрытая пара $$ на двух строках — без находок",
+          code == 0 and out == "", repr(out))
+    open(doc, "w").write("$$\nx = 1\n")
+    code, out, _ = run(["--lint", doc])
+    check("линтер: блок $$ без закрывающей — error, как в 0.7.0",
+          code == 1 and out == "строка 1: [error] Незакрытый блок формулы ($$)\n", repr(out))
 
     shutil.rmtree(tmp, ignore_errors=True)
     ok = all(results.values())

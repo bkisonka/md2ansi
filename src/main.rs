@@ -1,7 +1,8 @@
 //! CLI md2ansi: unix-фильтр Markdown → ANSI.
 //!
-//! md2ansi [ФАЙЛ…] [--width N] [--no-wrap] [--color РЕЖИМ] [--osc8] [--mc]
-//!         [--html] [--lint] [--fix [--write]] [--tui [ФАЙЛ]] [-h|--help]
+//! md2ansi [ФАЙЛ…] [--width N] [--no-wrap] [--color РЕЖИМ] [--math РЕЖИМ]
+//!         [--ascii-indices] [--osc8] [--mc] [--html] [--lint] [--fix [--write]]
+//!         [--tui [ФАЙЛ]] [-h|--help]
 //!         [-V|--version]
 //!
 //! Без ФАЙЛОВ (или при «-») читает stdin. Коды выхода: 0 — успех/чисто,
@@ -12,6 +13,7 @@ use std::path::PathBuf;
 
 use md2ansi::ansi::{sgr_open, ColorMode, Profile, Style, RESET};
 use md2ansi::lint::{lint, LintIssue};
+use md2ansi::math::{MathMode, Scripts};
 use md2ansi::render_terminal::{render, RenderOpts};
 use md2ansi::width::str_width;
 use md2ansi::MdParser;
@@ -25,8 +27,10 @@ const VERSION: &str = concat!(
 const HELP: &str = "\
 md2ansi — Markdown → ANSI для терминала (порт парсера md-reader)
 Синтаксис: CommonMark + GFM-таблицы и зачёркивание; формулы $…$ и $$…$$
-распознаются и выводятся дословно (не вычисляются и не рисуются).
-Запись LaTeX \\(...\\) и \\[...\\] не распознаётся — оберните формулу в $$…$$.
+и запись LaTeX \\(...\\) и \\[...\\] распознаются и рисуются знаками Unicode:
+дробь с чертой, степени и индексы. --math source — исходник LaTeX как есть.
+--ascii-indices — степени и индексы всегда как x^2 и y_1 (для шрифтов
+без знаков ⁴ и ᵢ).
 
 ИСПОЛЬЗОВАНИЕ:
     md2ansi [ФАЙЛ…] [ФЛАГИ]        без файлов или с «-» — читает stdin
@@ -36,6 +40,12 @@ md2ansi — Markdown → ANSI для терминала (порт парсера
     --no-wrap        не переносить строки (жёсткие <br> работают)
     --color РЕЖИМ    auto | always | never | text | truecolor | 256 | 16
                      (text — без escape-последовательностей вообще)
+    --math РЕЖИМ     render | source — формулы нарисованными (по умолчанию:
+                     дробь с чертой, степени и индексы знаками Unicode) или
+                     исходником LaTeX как есть
+    --ascii-indices  степени и индексы всегда записью x^2 и y_1 — для
+                     шрифтов, где знаков ⁴ и ᵢ нет (иначе они выходят
+                     знаками Unicode, где те есть: x², y₁)
     --osc8           гиперссылки OSC 8 (иначе адрес — подсказкой)
     --mc             вывод для встроенного просмотрщика mc: как --color=text,
                      ширина — не больше терминала. Распознаётся и без флага:
@@ -48,7 +58,8 @@ md2ansi — Markdown → ANSI для терминала (порт парсера
     --tui [ФАЙЛ]     редактор с живым превью: слева текст, справа рендер;
                      строки длиннее панели переносятся по её ширине;
                      без ФАЙЛа — пустой буфер (Ctrl+O — выбрать файл,
-                     Ctrl+S спросит имя при первом сохранении)
+                     Ctrl+S спросит имя при первом сохранении). --math и
+                     --ascii-indices действуют и на превью
     -h, --help       эта справка
     -V, --version    версия
 
@@ -80,6 +91,8 @@ struct Args {
     width: Option<usize>,
     no_wrap: bool,
     color: Option<ColorMode>,
+    math: Option<MathMode>,
+    ascii_indices: bool,
     osc8: bool,
     mc: bool,
     html: bool,
@@ -95,6 +108,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         width: None,
         no_wrap: false,
         color: None,
+        math: None,
+        ascii_indices: false,
         osc8: false,
         mc: false,
         html: false,
@@ -108,7 +123,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     for a in args {
         if let Some(eq) = a.find('=') {
             let name = &a[..eq];
-            if matches!(name, "--color" | "--width") {
+            if matches!(name, "--color" | "--width" | "--math") {
                 flat.push(name.to_string());
                 flat.push(a[eq + 1..].to_string());
                 continue;
@@ -147,6 +162,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                         .ok_or_else(|| format!("--color: неизвестный режим «{v}»"))?,
                 );
             }
+            "--math" => {
+                i += 1;
+                let v = args.get(i).ok_or("--math требует режим")?;
+                out.math = Some(
+                    MathMode::parse(v).ok_or_else(|| format!("--math: неизвестный режим «{v}»"))?,
+                );
+            }
+            "--ascii-indices" => out.ascii_indices = true,
             "--osc8" => out.osc8 = true,
             "--mc" => out.mc = true,
             "--html" => out.html = true,
@@ -155,7 +178,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--write" => out.write = true,
             "--tui" => out.tui = true,
             "-" => out.files.push("-".to_string()),
-            _ if a.starts_with("--") => return Err(format!("неизвестный флаг «{a}» (см. --help)")),
+            // любой другой дефис — флаг: файл с таким именем задаётся как ./…
+            _ if a.starts_with('-') => {
+                return Err(format!("неизвестный флаг «{a}» (см. --help; файл — ./{a})"))
+            }
             _ => out.files.push(a.to_string()),
         }
         i += 1;
@@ -208,6 +234,14 @@ fn main() {
     std::process::exit(code);
 }
 
+fn scripts(args: &Args) -> Scripts {
+    if args.ascii_indices {
+        Scripts::Ascii
+    } else {
+        Scripts::Unicode
+    }
+}
+
 /// Палитра, заданная явно: не пересчитывается авто-определением.
 fn forced_palette(mode: ColorMode) -> bool {
     matches!(
@@ -227,7 +261,8 @@ fn in_mc_viewer() -> bool {
 fn run(args: &Args) -> i32 {
     if args.tui {
         let path = args.files.iter().find(|f| f != &"-").map(PathBuf::from);
-        return match md2ansi::tui::run(&path) {
+        let (math, scripts) = (args.math.unwrap_or(MathMode::Render), scripts(args));
+        return match md2ansi::tui::run(&path, math, scripts) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("md2ansi: {e}");
@@ -303,6 +338,11 @@ fn run(args: &Args) -> i32 {
                     eprintln!("md2ansi: {name}: {e}");
                     return 1;
                 }
+                // молчаливая перезапись файла — плохой сюрприз: говорим, что
+                // именно записали (и молчим, если править было нечего)
+                if fixed != *src {
+                    eprintln!("md2ansi: {name}: правки записаны");
+                }
             } else {
                 buf.push_str(&fixed);
             }
@@ -350,6 +390,8 @@ fn run(args: &Args) -> i32 {
         width,
         wrap: !args.no_wrap,
         osc8,
+        math: args.math.unwrap_or(MathMode::Render),
+        scripts: scripts(args),
     };
 
     let mut out = String::new();

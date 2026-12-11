@@ -1,5 +1,6 @@
 //! Сверка формул с документацией LaTeX: конструкции из справочника проходят
-//! через md2ansi дословно. Источники (редакции на момент сверки, 0.7.0):
+//! через md2ansi дословно (0.7.0) и нарисованными (0.8.0). Источники
+//! (редакции на момент сверки, 0.7.0):
 //!
 //! * latexref.xyz — LaTeX2e unofficial reference manual, июнь 2026: разделы
 //!   Math formulas, Subscripts & superscripts, Math symbols, Math functions,
@@ -16,6 +17,7 @@
 
 use md2ansi::ansi::Profile;
 use md2ansi::lint::{fix, lint};
+use md2ansi::math::{MathMode, Scripts};
 use md2ansi::render_terminal::{render, RenderOpts};
 use md2ansi::{Mask, MdParser, Unpaired};
 
@@ -473,14 +475,20 @@ fn html(md: &str) -> String {
     md2ansi::parse_markdown(md)
 }
 
-fn text(md: &str, width: usize) -> String {
-    let opts = RenderOpts {
-        profile: Profile::Text,
+fn opts(profile: Profile, width: usize, math: MathMode) -> RenderOpts {
+    RenderOpts {
+        profile,
         width,
         wrap: true,
         osc8: false,
-    };
-    render(&html(md), &opts)
+        math,
+        scripts: Scripts::Unicode,
+    }
+}
+
+/// Вывод текстового профиля (тот же, что у встроенного просмотрщика mc).
+fn text(md: &str, width: usize, math: MathMode) -> String {
+    render(&html(md), &opts(Profile::Text, width, math))
 }
 
 fn mask(md: &str) -> Mask {
@@ -494,7 +502,8 @@ fn all_formulas() -> Vec<&'static str> {
 }
 
 /// Во всех контекстах инлайна каждая формула — один узел с источником
-/// целиком; линтер и автофикс её не замечают.
+/// целиком; в режиме исходника (`--math=source`) вывод дословный; линтер и
+/// автофикс формулу не замечают.
 #[test]
 fn inline_formulas_are_verbatim() {
     // (шаблон с местом формулы, разделители Markdown)
@@ -516,7 +525,7 @@ fn inline_formulas_are_verbatim() {
             );
             let out = html(&md);
             assert!(out.contains(&want), "{md:?} → {out}");
-            let txt = text(&md, 1000);
+            let txt = text(&md, 1000, MathMode::Source);
             assert!(
                 txt.contains(&format!("{delim}{f}{delim}")),
                 "{md:?} → {txt:?}"
@@ -548,7 +557,7 @@ fn inline_formulas_in_containers() {
     }
 }
 
-/// Выключные формулы: блок `$$` и забор ```math — дословная зона.
+/// Выключные формулы: блок `$$` и забор ```math — дословная зона парсера.
 #[test]
 fn display_formulas_are_verbatim() {
     for f in all_formulas() {
@@ -574,8 +583,9 @@ fn display_formulas_are_verbatim() {
     }
 }
 
-/// Инлайн-формула — одно слово: с приклеенным знаком она переносится только
-/// целиком, а не рвётся и не оставляет знак в начале следующей строки.
+/// Инлайн-формула в режиме исходника — одно слово: с приклеенным знаком она
+/// переносится только целиком, а не рвётся и не оставляет знак в начале
+/// следующей строки.
 #[test]
 fn inline_formula_moves_to_next_line_whole() {
     const WIDTH: usize = 40;
@@ -592,17 +602,190 @@ fn inline_formula_moves_to_next_line_whole() {
         for prefix in prefixes {
             let md = format!("{prefix}{token} и хвост.\n");
             for profile in [Profile::Text, Profile::Plain] {
-                let out = render(
-                    &html(&md),
-                    &RenderOpts {
-                        profile,
-                        width: WIDTH,
-                        wrap: true,
-                        osc8: false,
-                    },
-                );
+                let out = render(&html(&md), &opts(profile, WIDTH, MathMode::Source));
                 assert!(out.contains(&token), "{md:?} при ширине {WIDTH}: {out:?}");
             }
+        }
+    }
+}
+
+/// Каждая команда корпуса — знак, а не сырая `\команда`. Сырой остаётся
+/// только тот LaTeX, которому в терминале нет соответствия: преамбула,
+/// служебные длины и ограничитель без пары.
+#[test]
+fn corpus_commands_become_signs() {
+    const RAW: &[&str] = &[
+        "DeclareMathOperator",
+        "genfrac",
+        "newcommand",
+        "thickmuskip",
+    ];
+    // \right без \left — сломанный исходник, он читается дальше как написан
+    const UNPAIRED: &[&str] = &["right"];
+    for cmd in COMMANDS {
+        let name = cmd.trim_start_matches('\\');
+        if !name.is_ascii() || RAW.contains(&name) || UNPAIRED.contains(&name) {
+            continue;
+        }
+        let src = if name.starts_with(char::is_alphabetic) {
+            format!("{cmd}{{x}}")
+        } else {
+            cmd.to_string()
+        };
+        let out = md2ansi::math::inline(&src, Scripts::Unicode);
+        assert!(!out.contains(cmd), "{src:?} осталось сырым: {out:?}");
+    }
+}
+
+/// Каждый пример корпуса рисуется целиком: в выводе не остаётся команд LaTeX.
+#[test]
+fn examples_render_without_source_leftovers() {
+    // внутри `\mbox{…}` текст берётся как написан
+    const RAW: &[&str] = &["\\overbrace{x+x+\\cdots+x}^{\\mbox{\\(k\\) times}}"];
+    for f in EXAMPLES {
+        let out = md2ansi::math::inline(f, Scripts::Unicode);
+        assert!(!out.contains('\\') || RAW.contains(f), "{f:?} → {out:?}");
+        let lines = md2ansi::math::display(f, 60, Scripts::Unicode);
+        assert!(
+            lines.iter().all(|l| !l.contains('\\')) || RAW.contains(f),
+            "{f:?} → {lines:?}"
+        );
+    }
+}
+
+/// Весь корпус в документе, в инлайне и блоком, на любой ширине: без паник и
+/// escape-последовательностей, строки не шире терминала. Что не влезло —
+/// выходит исходником этой формулы: раскладка не выдумывает потерь.
+#[test]
+fn whole_corpus_renders_in_documents() {
+    use md2ansi::width::str_width;
+    for f in all_formulas() {
+        let md = format!("До ${f}$ после.\n\n$$\n{f}\n$$\n");
+        for width in [8usize, 13, 20, 40, 120] {
+            let out = text(&md, width, MathMode::Render);
+            assert!(!out.contains('\x1b'), "{md:?} при ширине {width}");
+            // строки, выходящие за край и в режиме исходника (узкий терминал,
+            // отступ пункта), — не дело формул
+            let as_is = text(&md, width, MathMode::Source);
+            for line in out.lines() {
+                assert!(
+                    str_width(line) <= width
+                        || f.lines().any(|l| line.contains(l))
+                        || as_is.lines().any(|l| l == line),
+                    "{md:?} при ширине {width}: {line:?}\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// Как выглядит нарисованная формула в документе: корни квадратного
+/// уравнения — картинка с чертой дроби и корнем, по центру; индексы у суммы в
+/// строке абзаца — знаками Unicode.
+#[test]
+fn formulas_are_drawn_in_the_document() {
+    let md = "Корни $ax^2 + bx + c = 0$:\n\n$$\n\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n";
+    assert_eq!(
+        text(md, 40, MathMode::Render),
+        concat!(
+            "Корни ax² + bx + c = 0:\n\n",
+            "                   ────────\n",
+            "            −b ± ╲╱b² − 4ac\n",
+            "           ─────────────────\n",
+            "                  2a\n"
+        )
+    );
+    // тот же исходник по требованию: `--math=source`
+    assert_eq!(
+        text(md, 40, MathMode::Source),
+        concat!(
+            "Корни $ax^2 + bx + c = 0$:\n\n",
+            "    \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n"
+        )
+    );
+    let md =
+        "$$\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix} \\left( \\frac{1}{x} \\right)\n$$\n";
+    assert_eq!(
+        text(md, 30, MathMode::Render),
+        "               ⎛ 1 ⎞\n         ⎛a  b⎞⎜───⎟\n         ⎝c  d⎠⎝ x ⎠\n"
+    );
+    // инлайн-формула в абзаце
+    assert_eq!(
+        text(
+            "Сумма $\\sum_{k=0}^{n} k = \\frac{n(n+1)}{2}$ в тексте.\n",
+            60,
+            MathMode::Render
+        ),
+        "Сумма ∑ₖ₌₀ⁿ k = (n(n + 1))/2 в тексте.\n"
+    );
+}
+
+/// Индексы в документе: у всего индекса есть знаки Unicode — он знаками
+/// (`b₁`, `yᵢ`, `X₂`); хоть одного нет — запись `^` и `_`, целиком (`w^q`),
+/// и вложенный индекс знаком не передаётся (`e^{x^2}` → `e^(x²)`).
+#[test]
+fn script_glyphs_in_the_document() {
+    let md = "Длина $w^{q}$, ширина $b_1$, высота $y_i$, время $X_2$ и $e^{x^2}$.\n";
+    assert_eq!(
+        text(md, 60, MathMode::Render),
+        "Длина w^q, ширина b₁, высота yᵢ, время X₂ и e^(x²).\n"
+    );
+}
+
+/// `--ascii-indices`: для шрифтов без знаков ⁴ и ᵢ степени и индексы всегда
+/// записью `^` и `_`. Выключная формула остаётся картинкой — степень над
+/// базой, индекс под ней; исходник (`--math=source`) флаг не меняет.
+#[test]
+fn ascii_indices_in_document() {
+    let ascii = |md: &str, width: usize| {
+        let mut o = opts(Profile::Text, width, MathMode::Render);
+        o.scripts = Scripts::Ascii;
+        render(&html(md), &o)
+    };
+    assert_eq!(ascii("Корни $x_1$ и $x^2$.\n", 60), "Корни x_1 и x^2.\n");
+    assert_eq!(
+        ascii("$$\n\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n", 60)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "                             ╱─────────",
+            "                            ╱   2",
+            "                     −b ± ╲╱  b   − 4ac",
+            "                    ────────────────────",
+            "                             2a",
+        ]
+    );
+    assert_eq!(
+        ascii("$$\n\\sum_{k=0}^{n} k\n$$\n", 20)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["        n", "        ∑   k", "      k = 0"]
+    );
+    // исходник — он и есть исходник: флаг индексов его не меняет
+    let src = "Корни $x_1$ и $x^2$.\n";
+    let out = |scripts| {
+        let mut o = opts(Profile::Text, 60, MathMode::Source);
+        o.scripts = scripts;
+        render(&html(src), &o)
+    };
+    assert_eq!(out(Scripts::Ascii), out(Scripts::Unicode));
+    assert!(out(Scripts::Ascii).contains("x_1"));
+}
+
+/// В режиме `--ascii-indices` весь корпус рисуется без потерь: остатка
+/// исходника не больше, чем с знаками Unicode (сырым остаётся то же, что
+/// и там — преамбула и служебные длины).
+#[test]
+fn corpus_renders_with_ascii_indices() {
+    for f in all_formulas() {
+        let u = md2ansi::math::inline(f, Scripts::Unicode);
+        let a = md2ansi::math::inline(f, Scripts::Ascii);
+        assert!(
+            a.matches('\\').count() <= u.matches('\\').count(),
+            "{f:?} → {a:?}"
+        );
+        for line in md2ansi::math::display(f, 60, Scripts::Ascii) {
+            assert!(line.chars().count() <= f.len().max(60), "{f:?} → {line:?}");
         }
     }
 }
@@ -612,8 +795,8 @@ fn inline_formula_moves_to_next_line_whole() {
 /// LaTeX (latexref, «Math formulas»): инлайн — `\(...\)` (предпочтительно)
 /// и `$...$`; выключная — `\[...\]`, окружения `displaymath` и `equation`;
 /// `$$...$$` — запись plain TeX, «официально не поддерживается». В Markdown
-/// приняты `$…$`, `$$…$$` и забор ```math — их md2ansi и узнаёт; правила
-/// `(tex_math_dollars)` — как в `mathWith` Pandoc.
+/// приняты `$…$`, `$$…$$` и забор ```math; правила `(tex_math_dollars)` —
+/// как в `mathWith` Pandoc. Запись LaTeX — тем же парам (`bracket_delimiters`).
 #[test]
 fn delimiters() {
     use Unpaired::{DigitAfter, NoCloser, SpaceBefore};
@@ -625,11 +808,15 @@ fn delimiters() {
     assert!(html("$$\na + b\n$$\n").contains("<pre><code class=\"language-math\">a + b\n"));
     assert!(html("```math\na + b\n```\n").contains("<pre><code class=\"language-math\">a + b\n"));
 
-    // LaTeX: `\(...\)`, `\[...\]` и окружения md2ansi не узнаёт — это
-    // обычный Markdown. Закреплено, чтобы расширение было осознанным: внутри
-    // них разметка разбирается (обратные слеши-экранирования съедаются)
-    let out = html("уравнение \\(a_1 + b_1\\) и \\[x \\* y \\* z\\]\n");
-    assert_eq!(out, "<p>уравнение (a_1 + b_1) и [x * y * z]</p>\n");
+    // LaTeX: `\(...\)` и `\[...\]` — та же роль, содержимое дословно
+    assert_eq!(
+        html("уравнение \\(a_1 + b_1\\) и \\[x \\* y \\* z\\]\n"),
+        format!(
+            "<p>уравнение {} и {}</p>\n",
+            math("\\(a_1 + b_1\\)"),
+            math("\\[x \\* y \\* z\\]")
+        )
+    );
 
     // правила Pandoc: открывающий — не перед пробелом; закрывающий — первая
     // же серия `$`, не после пробела и не перед цифрой
@@ -670,4 +857,190 @@ fn delimiters() {
             math("$x + y$")
         )
     );
+}
+
+/// Запись LaTeX — `\(...\)` и `\[...\]`: та же роль, что у долларовых пар.
+/// Отличия — против ложных срабатываний на экранированных скобках в тексте.
+#[test]
+fn bracket_delimiters() {
+    let math = |s: &str| format!("<code class=\"language-math\">{}</code>", esc(s));
+    // инлайн в абзаце, выключная в абзаце и блоком
+    assert!(html("уравнение \\(a_1 + b_1\\)\n").contains(&math("\\(a_1 + b_1\\)")));
+    assert!(html("формула \\[a + b\\] в абзаце\n").contains(&math("\\[a + b\\]")));
+    assert!(html("\\[\na + b\n\\]\n").contains("<pre><code class=\"language-math\">a + b\n"));
+
+    // чем не формула: пробел после открывающей, пусто, не закрыта — и
+    // литеральные скобки вокруг ссылки
+    let literal = |md: &str, want: &str| {
+        let out = html(md);
+        assert!(!out.contains("language-math"), "{md:?} → {out}");
+        assert_eq!(out, format!("<p>{want}</p>\n"));
+    };
+    literal("\\( x\\)\n", "( x)");
+    literal("\\(\\)\n", "()");
+    literal("\\(x + y\n", "(x + y");
+    literal("\\[x\\](y)\n", "[x](y)");
+    literal("\\[фу\\]\\(бар\\)\n", "[фу](бар)");
+    literal("\\[not a link](/foo)\n", "[not a link](/foo)");
+
+    // внутри чего `\(` не ищем: код-спан, забор, `$…$`
+    assert_eq!(html("`\\(x\\)`\n"), "<p><code>\\(x\\)</code></p>\n");
+    assert!(html("```\n\\(x\\)\n```\n").contains("<pre><code>\\(x\\)\n"));
+    assert!(html("$\\(x\\)$\n").contains(&math("$\\(x\\)$")));
+
+    // отрисовка: инлайн — строкой абзаца, блок — картинкой по центру
+    assert_eq!(
+        text("Значение \\(x^2 + y_1\\) здесь.\n", 60, MathMode::Render),
+        "Значение x² + y₁ здесь.\n"
+    );
+    assert_eq!(
+        text("\\[\n\\frac{a}{b}\n\\]\n", 20, MathMode::Render)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["         a", "        ───", "         b"]
+    );
+    // исходник — как написано, с разделителями
+    assert_eq!(
+        text("уравнение \\(a_1\\)\n", 60, MathMode::Source),
+        "уравнение \\(a_1\\)\n"
+    );
+    // незакрытый блок `\[` — error, автофикс ставит `\]`
+    let src = "текст\n\\[\nx\n";
+    let (_, mask) = MdParser::new().parse_with_mask(src);
+    let issues = lint(src, &mask);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!((issues[0].line, issues[0].warn), (2, false));
+    assert_eq!(md2ansi::lint::fix(src, &mask), "текст\n\\[\nx\n\\]\n");
+}
+
+/// Выключные пары `\[…\]` и `$$…$$` — симметрично: пробелы внутри
+/// разрешены; на отдельной строке — картинка, в абзаце с текстом — строкой.
+/// Инлайн в скобках — только вплотную: `\( x \)` — текст.
+#[test]
+fn display_pair_contexts() {
+    // в абзаце — строкой, как инлайн-формула
+    for md in [
+        "Формула \\[ E = mc^2 \\] в абзаце.\n",
+        "Формула $$ E = mc^2 $$ в абзаце.\n",
+    ] {
+        assert_eq!(
+            text(md, 60, MathMode::Render),
+            "Формула E = mc² в абзаце.\n",
+            "{md:?}"
+        );
+    }
+    assert_eq!(
+        text("Формула \\[ E = mc^2 \\] в абзаце.\n", 60, MathMode::Source),
+        "Формула \\[ E = mc^2 \\] в абзаце.\n"
+    );
+    // на отдельной строке — картинка: в несколько строк, одной строкой и с
+    // формулой на строке открывателя
+    for md in [
+        "\\[\n\\frac{a}{b}\n\\]\n",
+        "\\[ \\frac{a}{b} \\]\n",
+        "$$\n\\frac{a}{b}\n$$\n",
+        "$$ \\frac{a}{b} $$\n",
+        "\\[ \\frac{a}{b}\n\\]\n",
+    ] {
+        assert_eq!(
+            text(md, 20, MathMode::Render).lines().collect::<Vec<_>>(),
+            ["         a", "        ───", "         b"],
+            "{md:?}"
+        );
+    }
+    // строгость инлайна в скобках: с пробелом после открывающей — текст
+    assert_eq!(
+        text("Формула \\( x \\) в абзаце.\n", 60, MathMode::Render),
+        "Формула ( x ) в абзаце.\n"
+    );
+    // литеральные скобки вокруг ссылки — текст в обоих контекстах: якорь
+    // «после закрывающей `\]` нет `(`» действует и с пробелами внутри
+    assert_eq!(text("\\[x\\](y)\n", 60, MathMode::Render), "[x](y)\n");
+    assert_eq!(
+        text("См. \\[ x \\](y) в тексте.\n", 60, MathMode::Render),
+        "См. [ x ](y) в тексте.\n"
+    );
+    // цена в двойных долларах — не формула, даже с пробелом перед закрывающей
+    assert_eq!(text("$$5 и $$10\n", 60, MathMode::Render), "$$5 и $$10\n");
+    // пустое содержимое — не формула: литеральные скобки (пример 12
+    // спецификации) и пустой блок в долларах — как в 0.7.0
+    assert_eq!(text("\\[ \\]\n", 60, MathMode::Render), "[ ]\n");
+    assert_eq!(text("$$ $$\n", 60, MathMode::Render), "\n");
+}
+
+/// Пара, пересёкшая строки абзаца, — блок, и абзац рвётся вокруг неё.
+/// Доллары и скобки ведут себя одинаково во всех четырёх контекстах: блок,
+/// пара в абзаце, одна строка с текстом, незакрытая.
+#[test]
+fn display_pair_across_lines() {
+    let picture = ["         a", "        ───", "         b"];
+    // блоком становится и пара с формулой на строке открывателя: одинокая
+    // `$$` закрывает её, а не открывает новый блок (в 0.7.0 — warn и error)
+    for md in [
+        "$$\n\\frac{a}{b}\n$$\n",
+        "$$\\frac{a}{b}\n$$\n",
+        "\\[\\frac{a}{b}\n\\]\n",
+        "$$ \\frac{a}{b}\n$$\n",
+    ] {
+        assert_eq!(
+            text(md, 20, MathMode::Render).lines().collect::<Vec<_>>(),
+            picture,
+            "{md:?}"
+        );
+    }
+    // внутри абзаца — картинка, текст до и после — отдельные абзацы
+    for md in [
+        "До.\n$$\n\\frac{a}{b}\n$$\nПосле.\n",
+        "До.\n$$\\frac{a}{b}\n$$\nПосле.\n",
+        "До.\n\\[\\frac{a}{b}\n\\]\nПосле.\n",
+    ] {
+        let mut want = vec!["До.", ""];
+        want.extend_from_slice(&picture);
+        want.extend_from_slice(&["", "После."]);
+        assert_eq!(
+            text(md, 20, MathMode::Render).lines().collect::<Vec<_>>(),
+            want,
+            "{md:?}"
+        );
+    }
+    // закрывающая — после текста, на своей строке исходника
+    assert_eq!(
+        text("До.\n$$ \\frac{a}{b}\n $$\nПосле.\n", 20, MathMode::Render)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "До.",
+            "",
+            "         a",
+            "        ───",
+            "         b",
+            "",
+            "После."
+        ]
+    );
+    // перенос строки внутри пары — пробел, а пробел в формуле ничего не
+    // значит: `x` и `y` — одна строка, как в блоке `$$ … $$`
+    assert_eq!(
+        text("$$ x\n y $$\n", 20, MathMode::Render)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["         xy"]
+    );
+    // в режиме исходника — блок с отступом, без разделителей
+    assert_eq!(text("$$x = 1\n$$\n", 60, MathMode::Source), "    x = 1\n");
+    // две пары в одной строке с текстом — абзац с двумя инлайн-формулами
+    assert_eq!(
+        text("$$x$$ текст $$y$$\n", 60, MathMode::Render),
+        "x текст y\n"
+    );
+    // незакрытая — как в 0.7.0: error на строке открывателя, автофикс
+    // дописывает закрывающую строку; закрытая пересёкшая строки — без находок
+    let src = "$$\nx = 1\n";
+    let (_, mask) = MdParser::new().parse_with_mask(src);
+    let issues = lint(src, &mask);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!((issues[0].line, issues[0].warn), (1, false));
+    assert_eq!(fix(src, &mask), "$$\nx = 1\n$$\n");
+    let (_, mask) = MdParser::new().parse_with_mask("$$x = 1\n$$\n");
+    assert!(lint("$$x = 1\n$$\n", &mask).is_empty());
 }

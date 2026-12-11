@@ -17,6 +17,7 @@ use std::time::Instant;
 use md2ansi::ansi::Profile;
 use md2ansi::editor::Editor;
 use md2ansi::lint::lint;
+use md2ansi::math::{MathMode, Scripts};
 use md2ansi::render_terminal::{render, RenderOpts};
 use md2ansi::MdParser;
 
@@ -38,6 +39,8 @@ fn opts(profile: Profile) -> RenderOpts {
         width: PREVIEW_WIDTH,
         wrap: true,
         osc8: false,
+        math: MathMode::Render,
+        scripts: Scripts::Unicode,
     }
 }
 
@@ -82,6 +85,10 @@ fn editor_with(doc: &str) -> Editor {
 /// Документ, забитый формулами: инлайн в каждом абзаце (в том числе цены —
 /// не формулы), блоки `$$` обеих форм, забор ```math, цитата и пункт списка
 /// с формулами; абзац из одних непарных `$` — плотный поиск закрывающего.
+/// То же в записи LaTeX: `\(...\)`, блок `\[`, ложная ссылка `\[x\](y)` —
+/// текст, абзац из непарных `\(`. Пара `$$` на двух строках — в абзаце и
+/// ленивой строкой пункта: на каждую одинокую `$$` блочный разбор спрашивает
+/// инлайн-сканер, закрывает ли она открытую пару.
 fn math_doc(target: usize) -> String {
     let mut out = String::with_capacity(target + 4096);
     let mut i = 0usize;
@@ -98,10 +105,18 @@ fn math_doc(target: usize) -> String {
         out.push_str(&format!("$$E_{{{i}}} = mc^2$$\n\n"));
         out.push_str("> $$\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}$$\n\n");
         out.push_str("- пункт с $x_i + y_i$ и $2 + 2 = 4$\n- пункт\n  $$\n  a = b\n  $$\n\n");
+        out.push_str(&format!("$$x_{{{i}}} = 1\n$$\n\n"));
+        out.push_str(&format!("- текст с парой $$y_{{{i}}}\n$$\n\n"));
         if i % 3 == 0 {
             out.push_str("```math\nx' = f(x) + 42\n```\n\n");
         }
         out.push_str(&format!("{}\n\n", "$a ".repeat(20)));
+        out.push_str(
+            "Запись LaTeX: \\(x_i^2 + y_j\\) в тексте, блок \\[a + b\\] в абзаце и \
+             ложная ссылка \\[x\\](y) — текст, не формула.\n\n",
+        );
+        out.push_str("\\[\n\\frac{a + b}{c}\n\\]\n\n");
+        out.push_str(&format!("{}\n\n", "\\(a ".repeat(20)));
     }
     out
 }

@@ -45,6 +45,9 @@ pub struct FileTree {
     pub filter: String,
     pub selected: usize,
     nodes_built: usize,
+    /// фильтр подставлен, а не набран: первый же символ заменяет его, иначе
+    /// набор имени начинался бы с «.md» и дерево пустело
+    prefilled: bool,
 }
 
 impl FileTree {
@@ -58,6 +61,7 @@ impl FileTree {
             filter: String::new(),
             selected: 0,
             nodes_built,
+            prefilled: false,
         }
     }
 
@@ -73,8 +77,11 @@ impl FileTree {
         Ok(())
     }
 
+    /// Подставить фильтр (например, «.md» при открытии диалога): он показан, но
+    /// считается неподтверждённым — ввод его заменяет, а не дополняет.
     pub fn set_filter(&mut self, f: &str) {
         self.filter = f.to_lowercase();
+        self.prefilled = true;
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
 
@@ -212,6 +219,12 @@ impl FileTree {
 
     /// Печать в фильтр.
     pub fn filter_push(&mut self, c: char) {
+        if self.prefilled {
+            // подставленный фильтр не дополняется: «.md» + «readme» не находит
+            // ничего, а пользователь ждёт поиск по набранному
+            self.filter.clear();
+            self.prefilled = false;
+        }
         self.filter.push(c);
         let f = std::mem::take(&mut self.filter);
         self.filter = f.to_lowercase();
@@ -220,6 +233,8 @@ impl FileTree {
 
     /// Backspace в фильтре.
     pub fn filter_pop(&mut self) {
+        // правка подставленного фильтра — осознанная: дальше он обычный
+        self.prefilled = false;
         self.filter.pop();
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
@@ -454,6 +469,30 @@ mod tests {
         t.filter_pop();
         t.filter_pop();
         assert_eq!(t.filter, ".");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Подставленный «.md» — подсказка, а не начало ввода: первый символ
+    /// заменяет его. Было: «.md» + «readme» = «.mdreadme», дерево пустое.
+    #[test]
+    fn prefilled_filter_is_replaced_by_typing() {
+        let base = fixture("prefill");
+        let mut t = FileTree::build(&base);
+        t.set_filter(".md");
+        for c in "read".chars() {
+            t.filter_push(c);
+        }
+        assert_eq!(t.filter, "read");
+        assert!(t.rows().iter().any(|r| r.name == "readme.md"));
+        // набранный фильтр дальше дополняется как обычно
+        t.filter_push('m');
+        assert_eq!(t.filter, "readm");
+        // Backspace по подставленному — осознанная правка: он становится обычным
+        let mut t = FileTree::build(&base);
+        t.set_filter(".md");
+        t.filter_pop();
+        t.filter_push('x');
+        assert_eq!(t.filter, ".mx");
         std::fs::remove_dir_all(&base).ok();
     }
 

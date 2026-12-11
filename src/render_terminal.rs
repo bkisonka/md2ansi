@@ -5,6 +5,7 @@
 use crate::ansi::{osc8_open, sgr_open, Profile, Style, OSC8_CLOSE, RESET};
 use crate::highlight::{self, Highlighter};
 use crate::html_events::{tokenize, Ev, Tag};
+use crate::math::{self, MathMode, Scripts};
 use crate::width::{char_width, str_width};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,6 +22,10 @@ pub struct RenderOpts {
     pub width: usize,
     pub wrap: bool,
     pub osc8: bool,
+    /// формулы: нарисованные (`$x^2$` → `x²`) или исходник LaTeX
+    pub math: MathMode,
+    /// степени и индексы: знаками Unicode, где они есть, или всегда `^` и `_`
+    pub scripts: Scripts,
 }
 
 #[derive(Clone, Debug)]
@@ -32,13 +37,14 @@ struct Run {
     link_end: bool,
     /// жёсткий перенос (<br />)
     br: bool,
-    /// формула ($…$): одно слово, перенос внутри запрещён
+    /// формула ($…$) показана исходником: одно слово, перенос внутри запрещён
     math: bool,
 }
 
 enum Block {
     Head(u8, Vec<Run>),
     Para(Vec<Run>),
+    /// код-блок; с языком `math` — блок формулы (картинка или исходник)
     Code {
         lang: Option<String>,
         text: String,
@@ -96,7 +102,7 @@ fn align_of(a: &Option<String>) -> Align {
     }
 }
 
-fn build_blocks(evs: &[Ev]) -> Vec<Block> {
+fn build_blocks(evs: &[Ev], opts: &RenderOpts) -> Vec<Block> {
     let mut stack: Vec<Frame> = vec![Frame::Root(Vec::new())];
     let mut pending: Vec<Run> = Vec::new();
     let mut style_stack: Vec<Style> = Vec::new();
@@ -171,7 +177,7 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                     base.br = true;
                     pending.push(base);
                 }
-                Tag::P | Tag::H(_) | Tag::Th | Tag::Td => {}
+                Tag::P | Tag::Th | Tag::Td | Tag::H(_) => {}
                 Tag::Li => {
                     flush_pending_para(&mut pending, &mut stack);
                     stack.push(Frame::Li {
@@ -325,10 +331,19 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
                 );
             }
             Ev::Math(text) => {
-                // формула — единый неразрывный узел в роли инлайн-кода. Таб, как
-                // и во всём бегущем тексте, — пробел: сырой таб рвал бы расчёт
-                // ширины; мягкие переносы парсер уже заменил пробелами
                 let mut base = cur_runs!();
+                // нарисованная формула — обычный текст абзаца: переносится по
+                // своим пробелам (они стоят только у знаков операций)
+                if opts.math == MathMode::Render {
+                    if let Some(body) = formula_body(text) {
+                        base.text = math::inline(body, opts.scripts);
+                        pending.push(base);
+                        continue;
+                    }
+                }
+                // исходник — единый неразрывный узел в роли инлайн-кода. Таб, как
+                // и во всём бегущем тексте, — пробел: сырой таб рывал бы расчёт
+                // ширины; мягкие переносы парсер уже заменил пробелами
                 base.st = merge_style(base.st, Style::code_span());
                 base.text = text.replace('\t', " ");
                 base.math = true;
@@ -346,6 +361,14 @@ fn build_blocks(evs: &[Ev]) -> Vec<Block> {
         Some(Frame::Root(blocks)) => blocks,
         _ => Vec::new(),
     }
+}
+
+/// Текст формулы без разделителей: `$…$`, `$$…$$`, `\(…\)` или `\[…\]`.
+fn formula_body(text: &str) -> Option<&str> {
+    // пара `$$` — раньше одиночного `$`
+    const PAIRS: [(&str, &str); 4] = [("$$", "$$"), ("$", "$"), ("\\(", "\\)"), ("\\[", "\\]")];
+    let (open, close) = PAIRS.iter().find(|(open, _)| text.starts_with(*open))?;
+    text.strip_prefix(*open)?.strip_suffix(*close)
 }
 
 /// Pending-инлайны принадлежат ближайшему открытому контейнеру: при входе
@@ -388,7 +411,7 @@ fn push_block(stack: &mut [Frame], b: Block) {
 /* ===== Фаза 2: блоки → строки → ANSI ===== */
 
 pub fn render(html: &str, opts: &RenderOpts) -> String {
-    let blocks = build_blocks(&tokenize(html));
+    let blocks = build_blocks(&tokenize(html), opts);
     let mut out = String::new();
     render_blocks(&blocks, opts, Style::default(), 0, &mut out);
     out
@@ -403,11 +426,18 @@ fn render_blocks(
 ) {
     let mut first = true;
     for b in blocks {
+        // пустой блок (цитата без содержимого) — не блок, а пустота: иначе от
+        // него остаётся лишняя пустая строка
+        let mut buf = String::new();
+        render_block(b, opts, base, indent, &mut buf);
+        if buf.is_empty() {
+            continue;
+        }
         if !first {
             out.push('\n');
         }
         first = false;
-        render_block(b, opts, base, indent, out);
+        out.push_str(&buf);
     }
 }
 
@@ -467,6 +497,11 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
             for l in lines {
                 emit_line(out, &l, base, opts, indent);
             }
+        }
+        Block::Code { lang, text }
+            if opts.math == MathMode::Render && lang.as_deref() == Some("math") =>
+        {
+            render_formula(text, opts, base, indent, out)
         }
         Block::Code { lang, text } => {
             // код не переносится никогда; табы раскрываются до 4-колоночных стопов
@@ -585,6 +620,12 @@ fn render_block(b: &Block, opts: &RenderOpts, base: Style, indent: usize, out: &
                                 out.push_str(&marker_line);
                                 out.push('\n');
                             }
+                            // выключной формуле нужна отбивка и от первой строки пункта
+                            let formula = matches!(blk, Block::Code { lang, .. } if lang.as_deref() == Some("math"))
+                                && opts.math == MathMode::Render;
+                            if bi == 1 && formula {
+                                out.push('\n');
+                            }
                             render_block(blk, opts, base, indent + mw, out);
                             if bi < last_idx {
                                 out.push('\n');
@@ -637,15 +678,18 @@ fn render_table(
     } else {
         2 * ncols + 1
     });
-    while widths.iter().sum::<usize>() > avail {
-        let (mi, _) = widths
-            .iter()
-            .enumerate()
-            .max_by_key(|&(i, w)| (w * 1000 / (i + 1), i))
-            .unwrap();
-        if widths[mi] <= 3 {
+    // сжимаем самую широкую колонку, у которой ещё есть запас; запаса нет ни у
+    // одной — таблица неизбежно шире поля (минимум 3 клетки на колонку)
+    loop {
+        if widths.iter().sum::<usize>() <= avail {
             break;
         }
+        let Some(mi) = (0..ncols)
+            .filter(|&i| widths[i] > 3)
+            .max_by_key(|&i| widths[i])
+        else {
+            break;
+        };
         widths[mi] -= 1;
     }
     let boxy = !opts.profile.is_plain();
@@ -789,12 +833,41 @@ fn emit_box_row(
     }
 }
 
+/// Выключная формула: картина построчно, целиком по центру свободной ширины
+/// (каждую строку по её ширине не центрируем — картина съедет).
+fn render_formula(text: &str, opts: &RenderOpts, base: Style, indent: usize, out: &mut String) {
+    let lines = math::display(text, width_of(opts, indent), opts.scripts);
+    let w = lines.iter().map(|l| str_width(l)).max().unwrap_or(0);
+    // без переноса строк ширина бывает «бесконечной» (usize::MAX / 4) —
+    // тогда центрировать не по чему, формула идёт от края
+    let room = if opts.width < usize::MAX / 8 {
+        opts.width.saturating_sub(indent)
+    } else {
+        0
+    };
+    let lead = if room > w {
+        indent + (room - w) / 2
+    } else {
+        indent
+    };
+    for l in &lines {
+        if l.is_empty() {
+            out.push('\n');
+        } else {
+            push_styled(out, l, &base, opts, lead);
+        }
+    }
+}
+
 fn width_of(opts: &RenderOpts, indent: usize) -> usize {
     if !opts.wrap {
         // --no-wrap: строки не переносятся (кроме жёстких <br />)
         return usize::MAX / 4;
     }
-    opts.width.saturating_sub(indent).max(8)
+    // отступ вычитается из ширины терминала, а не наоборот: минимум в 8 клеток
+    // применялся ПОСЛЕ вычета, и строка в пункте списка выходила шире самого
+    // терминала (при --width 8 содержимое получало 8 клеток плюс маркер)
+    opts.width.saturating_sub(indent).max(1)
 }
 
 /// Стилизованная строка с отступом + RESET в конце.
@@ -852,15 +925,16 @@ fn emit_line(out: &mut String, atoms: &[Run], base: Style, opts: &RenderOpts, in
 }
 
 fn emit_line_into(out: &mut String, atoms: &[Run], base: Style, opts: &RenderOpts) {
-    let mut cur = Style::default();
+    // открыватель текущего стиля: сравнение по готовой строке, а не по Style —
+    // sgr_open на каждый атом считался дважды
+    let mut cur_sgr = sgr_open(&Style::default(), opts.profile);
     let mut opened = false;
     for a in atoms {
         if a.br {
             continue; // жёсткий перенос обрабатывается в wrap_runs (split)
         }
-        let eff = merge_style(base, a.st);
-        let sgr = sgr_open(&eff, opts.profile);
-        if sgr != sgr_open(&cur, opts.profile) {
+        let sgr = sgr_open(&merge_style(base, a.st), opts.profile);
+        if sgr != cur_sgr {
             if sgr.is_empty() {
                 // возврат к умолчанию — явный RESET, иначе прежний стиль течёт дальше
                 out.push_str(RESET);
@@ -869,11 +943,13 @@ fn emit_line_into(out: &mut String, atoms: &[Run], base: Style, opts: &RenderOpt
                 out.push_str(&sgr);
                 opened = true;
             }
-            cur = eff;
+            cur_sgr = sgr;
         }
         let text = &a.text;
         if let Some(href) = &a.link {
-            if opts.osc8 && opts.profile != Profile::Plain {
+            // Text — без единого escape-байта: гиперссылка только там, где ANSI
+            // уместен (в Plain её нет, как и в Text; разница — в атрибутах)
+            if opts.osc8 && !opts.profile.is_plain() {
                 out.push_str(&osc8_open(href));
                 out.push_str(text);
                 out.push_str(OSC8_CLOSE);
@@ -1001,7 +1077,10 @@ fn wrap_runs(runs: &[Run], opts: &RenderOpts, width: usize) -> Vec<Vec<Run>> {
             let mut text = String::new();
             for ch in a.text.chars() {
                 let cw = char_width(ch);
-                if *cur_w + cw > width && !text.is_empty() {
+                // перенос — если строка уже не пуста, даже когда это первый знак
+                // атома: иначе граница стилей ровно на правом краю давала строку
+                // на клетку шире ширины
+                if *cur_w + cw > width && (!text.is_empty() || !cur.is_empty()) {
                     cur.push(Run {
                         text: std::mem::take(&mut text),
                         ..a.clone()
@@ -1082,6 +1161,20 @@ mod tests {
     use super::*;
 
     fn render_md(md: &str, profile: Profile, width: usize) -> String {
+        render_with(md, profile, width, MathMode::Render)
+    }
+
+    fn render_with(md: &str, profile: Profile, width: usize, math: MathMode) -> String {
+        render_scripts(md, profile, width, Scripts::Unicode, math)
+    }
+
+    fn render_scripts(
+        md: &str,
+        profile: Profile,
+        width: usize,
+        scripts: Scripts,
+        math: MathMode,
+    ) -> String {
         render(
             &crate::parse_markdown(md),
             &RenderOpts {
@@ -1089,8 +1182,114 @@ mod tests {
                 width,
                 wrap: true,
                 osc8: false,
+                math,
+                scripts,
             },
         )
+    }
+
+    /// Тот же рендер, но с включёнными гиперссылками OSC 8.
+    fn render_osc8(md: &str, profile: Profile, width: usize) -> String {
+        render(
+            &crate::parse_markdown(md),
+            &RenderOpts {
+                profile,
+                width,
+                wrap: true,
+                osc8: true,
+                math: MathMode::Render,
+                scripts: Scripts::Unicode,
+            },
+        )
+    }
+
+    /// Text — «ни одного escape-байта», и `--osc8` этого не отменяет: раньше
+    /// профиль Text проходил проверку `!= Profile::Plain` и печатал OSC 8,
+    /// да ещё и подсказку адреса следом — ссылка выходила дважды.
+    #[test]
+    fn text_profile_has_no_osc8() {
+        assert_eq!(
+            render_osc8("[x](https://e.com/a)\n", Profile::Text, 60),
+            "x <https://e.com/a>\n"
+        );
+        // Plain: атрибуты есть, цвета и escape-гиперссылок нет — только подсказка
+        let out = render_osc8("[x](https://e.com/a)\n", Profile::Plain, 60);
+        assert!(!out.contains("\x1b]8;;"), "{out:?}");
+        assert!(out.contains("<https://e.com/a>"), "{out:?}");
+        // в цветном профиле — живая гиперссылка, без подсказки
+        let out = render_osc8("[x](https://e.com/a)\n", Profile::C256, 60);
+        assert!(out.contains("\x1b]8;;https://e.com/a\x1b\\"), "{out:?}");
+        assert!(!out.contains("<https://e.com/a>"), "{out:?}");
+    }
+
+    /// Граница стилей ровно на правом краю: строка уходила на клетку шире
+    /// ширины (`text` в push_atoms пуст в начале каждого атома).
+    #[test]
+    fn style_boundary_at_the_right_edge_does_not_overflow() {
+        assert_eq!(
+            render_md("aaaaaaaaaa*bb*\n", Profile::Text, 10),
+            "aaaaaaaaaa\nbb\n"
+        );
+        // выделение при этом на месте
+        let out = render_md("aaaaaaaaaa*bb*\n", Profile::Plain, 10);
+        assert!(out.contains("\x1b[3mbb\x1b[0m"), "{out:?}");
+        // в ячейке таблицы переполнение ломало выравнивание соседей
+        let out = render_md(
+            "| a | b |\n|---|---|\n| aaaaaaaaaa*bb* | x |\n",
+            Profile::Text,
+            24,
+        );
+        for line in out.lines() {
+            assert!(str_width(line) <= 24, "{line:?}");
+        }
+    }
+
+    /// Сжатие колонок сдавалось на первой колонке, дошедшей до минимума:
+    /// таблица выходила вдвое шире, чем могла.
+    #[test]
+    fn wide_table_is_shrunk_to_the_field() {
+        // 6 колонок по минимум 3 клетки + 5 разделителей по 2
+        let md = "| c0 | c1 | c2 | c3 | c4 | c5 |\n|---|---|---|---|---|---|\n\
+                  | aaaa | bbbb | cccc | dddd | eeee | ffff |\n";
+        let out = render_md(md, Profile::Text, 20);
+        for line in out.lines() {
+            assert!(str_width(line) <= 28, "{line:?} — {}", str_width(line));
+        }
+        // 8 колонок по 20 знаков в 40 клеток: раньше выходило 112
+        let mut wide = String::from("|");
+        for i in 0..8 {
+            wide.push_str(&format!(" c{i} |"));
+        }
+        wide.push_str("\n|");
+        for _ in 0..8 {
+            wide.push_str("---|");
+        }
+        wide.push_str("\n|");
+        for _ in 0..8 {
+            wide.push_str(" xxxxxxxxxxxxxxxxxxxx |");
+        }
+        wide.push('\n');
+        let out = render_md(&wide, Profile::Text, 40);
+        for line in out.lines() {
+            assert!(str_width(line) <= 40, "{} клеток", str_width(line));
+        }
+    }
+
+    /// Пустая цитата не даёт лишней пустой строки: от неё оставался один
+    /// разделитель блоков.
+    #[test]
+    fn empty_quote_is_not_a_blank_block() {
+        assert_eq!(render_md("a\n\n>\n\nb\n", Profile::Text, 60), "a\n\nb\n");
+        assert_eq!(
+            render_md("a\n\nb\n", Profile::Text, 60),
+            "a\n\nb\n",
+            "без цитаты — то же"
+        );
+        assert_eq!(
+            render_md("> a\n\n>\n\n> b\n", Profile::Text, 60),
+            "> a\n\n> b\n",
+            "пустая цитата между двумя непустыми: одна пустая строка, а не две"
+        );
     }
 
     #[test]
@@ -1188,82 +1387,321 @@ mod tests {
     }
 
     #[test]
-    fn inline_math_is_one_unbreakable_word() {
-        // формула с пробелами переносится только целиком, а не по своему пробелу
-        let out = render_md("слово слово $a + b + c$ хвост\n", Profile::Text, 17);
-        assert_eq!(out, "слово слово\n$a + b + c$ хвост\n");
+    fn inline_formula_is_rendered_as_text() {
+        // нарисованная формула — часть фразы: переносится по своим пробелам
+        // (они стоят только у знаков операций), цвет кода не наследует
+        assert_eq!(
+            render_md("корни $x_1 + y_2$, а гипотенуза\n", Profile::Text, 14),
+            "корни x₁ + y₂,\nа гипотенуза\n"
+        );
+        // пересекает строки абзаца — рисуется как одна формула
+        assert_eq!(
+            render_md("сумма $a +\nb$ здесь\n", Profile::Text, 60),
+            "сумма a + b здесь\n"
+        );
+        // скобка и запятая при формулу не приклеиваются намертво: это текст
+        assert_eq!(
+            render_md("значение ($x + y$) равно\n", Profile::Text, 13),
+            "значение (x +\ny) равно\n"
+        );
+        // пробелы и табы в формуле значат то же, что в TeX: ничего (кроме
+        // окружения \text); повторные пробелы абзаца схлопываются
+        assert_eq!(render_md("$a\tb$\n", Profile::Text, 60), "ab\n");
+        assert_eq!(render_md("$a \\quad b$\n", Profile::Text, 60), "a b\n");
+        assert_eq!(
+            render_md("$x$ `y`\n", Profile::C256, 60),
+            "x \x1b[38;5;179my\x1b[0m\n"
+        );
+        // внутри акцента — с его атрибутом
+        assert_eq!(render_md("*$x$*\n", Profile::C256, 60), "\x1b[3mx\x1b[0m\n");
+        // в клетке таблицы — той же ширины, что нарисованный текст
+        assert_eq!(
+            render_md("| $x^2$ |\n|---|\n| $y_1$ |\n", Profile::Text, 60),
+            render_md("| x² |\n|---|\n| y₁ |\n", Profile::Text, 60)
+        );
+    }
+
+    #[test]
+    fn inline_formula_as_source_is_one_unbreakable_word() {
+        // исходник формулы с пробелами переносится только целиком
+        let src = |md: &str, width: usize| render_with(md, Profile::Text, width, MathMode::Source);
+        assert_eq!(
+            src("слово слово $a + b + c$ хвост\n", 17),
+            "слово слово\n$a + b + c$ хвост\n"
+        );
         // у края 120 колонок — то же: на следующую строку переходит вся формула
         // (109 + пробел + 11 клеток формулы = 121 — на одну клетку шире)
         let md = format!("{} $f(x) = yz$ хвост", "a".repeat(109));
         assert_eq!(
-            render_md(&md, Profile::Text, 120),
+            src(&md, 120),
             format!("{}\n$f(x) = yz$ хвост\n", "a".repeat(109))
         );
         // формула длиннее ширины режется по клеткам — как сверхдлинное слово
-        assert_eq!(
-            render_md("$abcdefghijkl$\n", Profile::Text, 10),
-            "$abcdefghi\njkl$\n"
-        );
-        // пересекает строки абзаца — выводится одной строкой
-        assert_eq!(
-            render_md("сумма $a +\nb$ здесь\n", Profile::Text, 60),
-            "сумма $a + b$ здесь\n"
-        );
+        assert_eq!(src("$abcdefghijkl$\n", 10), "$abcdefghi\njkl$\n");
+        assert_eq!(src("сумма $a +\nb$ здесь\n", 60), "сумма $a + b$ здесь\n");
         // в заголовке — то же слово (ширина меньше 8 поднимается до 8)
+        assert_eq!(src("# сумма $x + y$\n", 11), "сумма\n$x + y$\n=======\n");
+        assert_eq!(src("$a\tb$\n", 60), "$a b$\n");
+        // формула — часть слова: запятая едет вместе с ней, без вставленного пробела
         assert_eq!(
-            render_md("# сумма $x + y$\n", Profile::Text, 11),
-            "сумма\n$x + y$\n=======\n"
+            src("корни $x_1 + y_2$, а гипотенуза\n", 14),
+            "корни\n$x_1 + y_2$, а\nгипотенуза\n"
         );
-        // таб в формуле — пробел, как во всём бегущем тексте
-        assert_eq!(render_md("$a\tb$\n", Profile::Text, 60), "$a b$\n");
-    }
-
-    #[test]
-    fn math_glued_to_text_stays_in_its_word() {
-        // формула — часть слова: склеенная с ней запятая не отбивается
-        // (ни пробелом перед ней, ни разрывом строки) и едет вместе с формулой
-        let out = render_md("корни $x_1 + y_2$, а гипотенуза\n", Profile::Text, 14);
-        assert_eq!(out, "корни\n$x_1 + y_2$, а\nгипотенуза\n");
-        // формула с запятой не помещалась в остаток строки — ушла вниз целиком
-        let out = render_md("корни из $x + y$, далее текст\n", Profile::Text, 13);
-        assert_eq!(out, "корни из\n$x + y$,\nдалее текст\n");
-        // текст без пробела слева — то же слово: переносится вместе, без
-        // вставленного пробела
-        let out = render_md("см.$x$ и ещё слова здесь\n", Profile::Text, 12);
-        assert_eq!(out, "см.$x$ и ещё\nслова здесь\n");
-        // формула, открывающая скобку, не отрывается от неё
-        let out = render_md("значение ($x + y$) равно\n", Profile::Text, 13);
-        assert_eq!(out, "значение\n($x + y$)\nравно\n");
-    }
-
-    #[test]
-    fn math_styles() {
-        // инлайн-формула — в роли инлайн-кода
         assert_eq!(
-            render_md("$x$ `y`\n", Profile::C256, 60),
+            src("корни из $x + y$, далее текст\n", 13),
+            "корни из\n$x + y$,\nдалее текст\n"
+        );
+        assert_eq!(
+            src("см.$x$ и ещё слова здесь\n", 12),
+            "см.$x$ и ещё\nслова здесь\n"
+        );
+        assert_eq!(
+            src("значение ($x + y$) равно\n", 13),
+            "значение\n($x + y$)\nравно\n"
+        );
+    }
+
+    #[test]
+    fn display_formula_is_a_centered_picture() {
+        // выключная формула: картина построчно, целиком по центру свободной
+        // ширины; пустая строка в блоке делит формулы
+        let md = "до\n\n$$\n\\frac{a+b}{c}\n$$\n\nпосле\n";
+        assert_eq!(
+            render_md(md, Profile::Text, 20),
+            "до\n\n       a + b\n      ───────\n         c\n\nпосле\n"
+        );
+        // забор ```math — тот же блок
+        assert_eq!(
+            render_md("```math\n\\sqrt{x + y}\n```\n", Profile::Text, 12),
+            "    ─────\n  ╲╱x + y\n"
+        );
+        // шире терминала: одна строка, если влезает, — иначе исходник как есть
+        let long = "$$\n\\alpha + \\beta + \\gamma\n$$\n";
+        assert_eq!(render_md(long, Profile::Text, 10), "α + β + γ\n");
+        assert_eq!(
+            render_md(long, Profile::Text, 5),
+            "\\alpha + \\beta + \\gamma\n"
+        );
+        // без переноса строк ширина не ограничена — всегда картина
+        let no_wrap = render(
+            &crate::parse_markdown("$$\n\\frac{aaaaaaaaaa}{bbbbbbbbbb}\n$$\n"),
+            &RenderOpts {
+                wrap: false,
+                ..RenderOpts {
+                    profile: Profile::Text,
+                    width: 8,
+                    wrap: true,
+                    osc8: false,
+                    math: MathMode::Render,
+                    scripts: Scripts::Unicode,
+                }
+            },
+        );
+        assert_eq!(no_wrap, " aaaaaaaaaa\n────────────\n bbbbbbbbbb\n");
+        // в пункте списка — по центру его ширины
+        assert_eq!(
+            render_md("- $$\n  \\frac{a}{b}\n  $$\n", Profile::Text, 14),
+            "- \n       a\n      ───\n       b\n"
+        );
+    }
+
+    /// Намеренное правило: выключная пара (`\[…\]`, `$$…$$`) с текстом
+    /// рядом рисуется в строке, как инлайн-формула, — намерение автора
+    /// понятно, и оставлять сырые `\[` … `\]` хуже, чем нарисовать строкой.
+    #[test]
+    fn display_pair_inside_paragraph_is_inline() {
+        // гольдены: `\[ E = mc^2 \]` в абзаце → `E = mc²`; доллары — так же
+        assert_eq!(
+            render_md("до \\[ E = mc^2 \\] после\n", Profile::Text, 60),
+            "до E = mc² после\n"
+        );
+        assert_eq!(
+            render_md("до $$x^2$$ после\n", Profile::Text, 60),
+            "до x² после\n"
+        );
+        assert_eq!(
+            render_md("до $$ x^2 $$ после\n", Profile::Text, 60),
+            "до x² после\n"
+        );
+        assert_eq!(
+            render_md("до \\[\\frac{a}{b}\\] после\n", Profile::Text, 60),
+            "до a/b после\n"
+        );
+        // переносится по своим пробелам, как обычный текст
+        assert_eq!(
+            render_md("до $$ a + b $$ после\n", Profile::Text, 9),
+            "до a + b\nпосле\n"
+        );
+        // `\(` — строго: с пробелом это экранированные скобки в тексте
+        assert_eq!(
+            render_md("до \\( x \\) после\n", Profile::Text, 60),
+            "до ( x ) после\n"
+        );
+        // ложная ссылка — текст
+        assert_eq!(
+            render_md("до \\[x\\](y) после\n", Profile::Text, 60),
+            "до [x](y) после\n"
+        );
+        // в пункте, цитате, заголовке и клетке — тоже в строке
+        assert_eq!(
+            render_md("- до $$x^2$$ после\n- второй\n", Profile::Text, 40),
+            "- до x² после\n- второй\n"
+        );
+        assert_eq!(
+            render_md("> до $$x^2$$ после\n", Profile::Text, 40),
+            "> до x² после\n"
+        );
+        assert_eq!(
+            render_md("# заголовок $$x^2$$\n", Profile::Text, 40),
+            "заголовок x²\n============\n"
+        );
+        assert_eq!(
+            render_md("| $$x^2$$ |\n|---|\n", Profile::Text, 40),
+            "x² \n"
+        );
+        // в режиме исходника — как было: одно неразрывное слово
+        assert_eq!(
+            render_with("до $$ x^2 $$ после\n", Profile::Text, 40, MathMode::Source),
+            "до $$ x^2 $$ после\n"
+        );
+    }
+
+    /// Абзац, где выключная пара одна, — блок-картинка по центру, даже если
+    /// открывающая стоит не отдельной строкой и блоком её не увидел парсер.
+    #[test]
+    fn paragraph_of_one_display_formula_is_a_picture() {
+        let picture = "         a\n        ───\n         b\n";
+        assert_eq!(
+            render_md("\\[ \\frac{a}{b}\n\\]\n", Profile::Text, 20),
+            picture
+        );
+        assert_eq!(
+            render_md("\\[\n\\frac{a}{b}\n\\]\n", Profile::Text, 20),
+            picture
+        );
+        assert_eq!(
+            render_md("\\[ E = mc^2\n\\]\n", Profile::Text, 40),
+            "                E = mc²\n"
+        );
+        // в пункте и в цитате — по центру их ширины
+        assert_eq!(
+            render_md("- \\[ \\frac{a}{b}\n  \\]\n- b\n", Profile::Text, 20),
+            "- \n          a\n         ───\n          b\n- b\n"
+        );
+        assert_eq!(
+            render_md("> \\[ x\n> \\]\n", Profile::Text, 20),
+            ">         x\n"
+        );
+        // с акцентом блок не положен: абзац остаётся абзацем
+        assert_eq!(render_md("*$$x^2$$*\n", Profile::Text, 60), "x²\n");
+    }
+
+    #[test]
+    fn formula_as_source_keeps_code_styles() {
+        // исходник инлайн-формулы — в роли инлайн-кода
+        let src = |md: &str| render_with(md, Profile::C256, 60, MathMode::Source);
+        assert_eq!(
+            src("$x$ `y`\n"),
             "\x1b[38;5;179m$x$\x1b[0m \x1b[38;5;179my\x1b[0m\n"
         );
         assert_eq!(
-            render_md("*$x$*\n", Profile::C256, 60),
+            src("*$x$*\n"),
             "\x1b[3;38;5;179m$x$\x1b[0m\n",
             "внутри акцента — с его атрибутом"
         );
-        // блок формулы — как код-блок без языка: серый, с отступом, без переноса
+        // блок — как код-блок без языка: серый, с отступом, без переноса
         let block = "$$\nx #1 `a` 'q' 42\n$$\n";
-        assert_eq!(render_md(block, Profile::Text, 10), "    x #1 `a` 'q' 42\n");
         assert_eq!(
-            render_md(block, Profile::C256, 60),
-            "    \x1b[38;5;245mx #1 `a` 'q' 42\x1b[0m\n"
+            render_with(block, Profile::Text, 10, MathMode::Source),
+            "    x #1 `a` 'q' 42\n"
         );
-        // забор ```math — тот же блок: без подсветки «строк» и «чисел»
+        assert_eq!(src(block), "    \x1b[38;5;245mx #1 `a` 'q' 42\x1b[0m\n");
+        // нарисованный блок — без цвета кода
         assert_eq!(
-            render_md("```math\nx' = 42\n```\n", Profile::C256, 60),
-            "    \x1b[38;5;245mx' = 42\x1b[0m\n"
+            render_md("$$\nx = 1\n$$\n", Profile::C256, 60),
+            " ".repeat(27) + "x = 1\n"
         );
         // неизвестный язык по-прежнему подсвечивается универсально
         assert_eq!(
             render_md("```xml\nx = 42\n```\n", Profile::C256, 60),
             "    \x1b[38;5;245mx = \x1b[38;5;81m42\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn index_without_glyph_falls_back_to_notation() {
+        // умный режим: глиф есть — знак, нет — запись; в одной строке абзаца
+        assert_eq!(
+            render_md(
+                "длина $w^{q}$, ширина $b_1$, высота $y_i$\n",
+                Profile::Text,
+                60
+            ),
+            "длина w^q, ширина b₁, высота yᵢ\n"
+        );
+        // без глифов выключная формула ставит степень над базой
+        assert_eq!(
+            render_md("$$\nw^{q}\n$$\n", Profile::Text, 12),
+            "      q\n    w\n"
+        );
+    }
+
+    #[test]
+    fn ascii_indices_in_a_document() {
+        // `--ascii-indices`: степени и индексы записью — в строке абзаца
+        let md = "корни $x_1 + y_2$, $w^{q}$ и набор $x²$\n";
+        assert_eq!(
+            render_scripts(md, Profile::Text, 60, Scripts::Ascii, MathMode::Render),
+            "корни x_1 + y_2, w^q и набор x²\n"
+        );
+        // выключная формула остаётся картинкой: степень над базой, индекс под ней
+        let block = "$$\nx_i^2 + b_1\n$$\n";
+        assert_eq!(
+            render_scripts(block, Profile::Text, 14, Scripts::Ascii, MathMode::Render),
+            "    2\n  x   + b\n    i     1\n"
+        );
+        assert_eq!(
+            render_scripts(block, Profile::Text, 14, Scripts::Unicode, MathMode::Render),
+            "   xᵢ² + b₁\n"
+        );
+        // исходник — он и есть исходник: флаг его не меняет
+        let md = "корни $x_1 + y_2$\n";
+        assert_eq!(
+            render_scripts(md, Profile::Text, 60, Scripts::Ascii, MathMode::Source),
+            render_with(md, Profile::Text, 60, MathMode::Source)
+        );
+    }
+
+    #[test]
+    fn bracket_math_in_a_document() {
+        // \(…\) — как $…$: строка абзаца, переносится по своим пробелам
+        assert_eq!(
+            render_md("корни \\(x_1 + y_2\\), а\n", Profile::Text, 14),
+            "корни x₁ + y₂,\nа\n"
+        );
+        // \[…\] всей строкой — блок-картинка, с текстом рядом — строкой
+        assert_eq!(
+            render_md("\\[\\frac{a}{b}\\]\n", Profile::Text, 20),
+            "         a\n        ───\n         b\n"
+        );
+        assert_eq!(
+            render_md("до \\[\\frac{a}{b}\\] после\n", Profile::Text, 20),
+            "до a/b после\n"
+        );
+        // в заголовке — строкой
+        assert_eq!(
+            render_md("# \\[\\frac{a}{b}\\]\n", Profile::Text, 60),
+            "a/b\n===\n"
+        );
+        // исходник — как у долларовых формул, в роли инлайн-кода
+        assert_eq!(
+            render_with("\\(x\\)\n", Profile::C256, 60, MathMode::Source),
+            "\x1b[38;5;179m\\(x\\)\x1b[0m\n"
+        );
+        // что формулой не считается — обычный текст
+        assert_eq!(
+            render_md("\\( x\\) и \\[x\\](y)\n", Profile::Text, 60),
+            "( x) и [x](y)\n"
         );
     }
 }

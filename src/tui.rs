@@ -25,6 +25,7 @@ use crate::editor::Editor;
 use crate::filetree::{Activate, FileTree};
 use crate::input::{decode, read_more, Key};
 use crate::lint::lint;
+use crate::math::{MathMode, Scripts};
 use crate::parser::MdParser;
 use crate::render_terminal::{render, RenderOpts};
 use crate::tty::{
@@ -74,6 +75,9 @@ struct Tui {
     status: String,
     status_warn: bool,
     profile: Profile,
+    /// как рисовать формулы — те же `--math` и `--ascii-indices`, что у фильтра
+    math: MathMode,
+    scripts: Scripts,
     /// открытый файловый диалог (Ctrl+O)
     dialog: Option<FileTree>,
     /// Enter в диалоге при грязном буфере: второй Enter открывает без сохранения
@@ -98,7 +102,7 @@ fn detect_eol(text: &str) -> &'static str {
     }
 }
 
-pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
+pub fn run(path: &Option<PathBuf>, math: MathMode, scripts: Scripts) -> Result<(), String> {
     // без имени файла — пустой буфер: файл выбирается через Ctrl+O,
     // имя для сохранения спрашивается при первом Ctrl+S
     let (text, path) = match path {
@@ -147,6 +151,8 @@ pub fn run(path: &Option<PathBuf>) -> Result<(), String> {
         status: String::new(),
         status_warn: false,
         profile,
+        math,
+        scripts,
         dialog: None,
         open_pending: false,
         save_as: None,
@@ -522,6 +528,8 @@ fn refresh_preview(t: &mut Tui) {
         width: pane_w,
         wrap: true,
         osc8: false,
+        math: t.math,
+        scripts: t.scripts,
     };
     t.preview = render(&html, &opts).lines().map(str::to_string).collect();
 }

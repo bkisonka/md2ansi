@@ -54,8 +54,9 @@ pub enum Ev {
         lang: Option<String>,
         text: String,
     },
-    /// <code class="language-math">…</code> — формула `$…$` целиком, с
-    /// разделителями; для рендера это одно слово, которое нельзя разорвать
+    /// <code class="language-math">…</code> — формула (`$…$`, `\(…\)`)
+    /// целиком, с разделителями; для рендера это одно слово, которое нельзя
+    /// разорвать
     Math(String),
 }
 
@@ -152,13 +153,15 @@ fn parse_attrs(s: &str) -> Attrs {
         while i < b.len() && b[i] != b'"' {
             i += 1;
         }
-        let value = &s[vstart..i.min(b.len())];
+        // значения парсер экранирует тем же esc(), что и текст (`alt="a &amp; b"`,
+        // `href="/x?b=1&amp;c=2"`): без раскрытия они уходят в вывод как есть
+        let value = unescape(&s[vstart..i.min(b.len())]);
         i += 1; // закрывающая кавычка
         match name {
-            "href" => attrs.href = Some(value.to_string()),
-            "title" => attrs.title = Some(value.to_string()),
-            "alt" => attrs.alt = Some(value.to_string()),
-            "align" => attrs.align = Some(value.to_string()),
+            "href" => attrs.href = Some(value),
+            "title" => attrs.title = Some(value),
+            "alt" => attrs.alt = Some(value),
+            "align" => attrs.align = Some(value),
             "start" => attrs.start = value.parse().ok(),
             "class" => {
                 // class="language-X"
@@ -381,6 +384,31 @@ mod tests {
         }
         match &evs[1] {
             Ev::Start(Tag::Td, a) => assert_eq!(a.align.as_deref(), Some("right")),
+            e => panic!("{e:?}"),
+        }
+    }
+
+    /// Значения парсер экранирует тем же esc(), что и текст: без раскрытия
+    /// `alt="a &amp; b"` уходил в вывод как есть, а `&amp;` в href ломал OSC 8.
+    #[test]
+    fn attribute_values_are_unescaped() {
+        let evs = tokenize("<img src=\"/i.png\" alt=\"a &amp; b &lt;c&gt;\" />");
+        match &evs[0] {
+            Ev::Start(Tag::Img, a) => assert_eq!(a.alt.as_deref(), Some("a & b <c>")),
+            e => panic!("{e:?}"),
+        }
+        let evs = tokenize("<a href=\"/x?b=1&amp;c=2\" title=\"t &amp; t\">x</a>");
+        match &evs[0] {
+            Ev::Start(Tag::A, a) => {
+                assert_eq!(a.href.as_deref(), Some("/x?b=1&c=2"));
+                assert_eq!(a.title.as_deref(), Some("t & t"));
+            }
+            e => panic!("{e:?}"),
+        }
+        // язык берётся из class, раскрытие его не портит
+        let evs = tokenize("<code class=\"language-js\">x</code>");
+        match &evs[0] {
+            Ev::Start(Tag::Code, a) => assert_eq!(a.lang.as_deref(), Some("js")),
             e => panic!("{e:?}"),
         }
     }

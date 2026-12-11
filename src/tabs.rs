@@ -61,7 +61,6 @@ fn expand_uncached(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut col: usize = 0;
     let mut i: usize = 0;
-    let struct_zone = true;
     while i < b.len() {
         let c = b[i];
         if c == b' ' {
@@ -79,23 +78,20 @@ fn expand_uncached(line: &str) -> String {
             i += 1;
             continue;
         }
-        if struct_zone {
-            if c == b'>' {
-                // после «>» структурная зона продолжается
-                out.push('>');
-                col += 1;
-                i += 1;
-                continue;
-            }
-            if let Some(len) = structural_marker_len(&line[i..]) {
-                out.push_str(&line[i..i + len]);
-                col += len;
-                i += len;
-                continue;
-            }
-            // структурная зона кончилась; хвост копируется дословно (как в JS,
-            // где присваивание struct=false тоже не читается)
+        if c == b'>' {
+            // после «>» структурная зона продолжается
+            out.push('>');
+            col += 1;
+            i += 1;
+            continue;
         }
+        if let Some(len) = structural_marker_len(&line[i..]) {
+            out.push_str(&line[i..i + len]);
+            col += len;
+            i += len;
+            continue;
+        }
+        // зона кончилась: остаток строки копируется дословно, табы в нём — как есть
         out.push_str(&line[i..]);
         return out;
     }

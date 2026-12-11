@@ -248,10 +248,14 @@ impl Highlighter {
         let lc = line_comment_prefix(self.lang);
         let bcomment = block_comment(self.lang);
         let chars: Vec<char> = line.chars().collect();
+        // байтовое начало каждого символа: хвост берётся срезом, а не копией —
+        // сборка `String` на каждом шаге делала разбор строки квадратичным
+        let bytes: Vec<usize> = line.char_indices().map(|(b, _)| b).collect();
+        let at = |i: usize| bytes.get(i).copied().unwrap_or(line.len());
         let mut i = 0usize;
         let mut plain = String::new();
         while i < chars.len() {
-            let rest: String = chars[i..].iter().collect();
+            let rest = &line[at(i)..];
             // внутри блочного комментария ищем конец
             if self.in_block_comment {
                 if let Some(byte_pos) = rest.find("*/") {
@@ -266,7 +270,7 @@ impl Highlighter {
                     i += char_pos + 2;
                     continue;
                 }
-                push(&rest, Tok::Comment, &mut out);
+                push(rest, Tok::Comment, &mut out);
                 return out; // вся строка — комментарий
             }
             // строчный комментарий — до конца строки
@@ -274,7 +278,7 @@ impl Highlighter {
                 if rest.starts_with(prefix) {
                     push(&plain, Tok::Plain, &mut out);
                     plain.clear();
-                    push(&rest, Tok::Comment, &mut out);
+                    push(rest, Tok::Comment, &mut out);
                     return out;
                 }
             }
@@ -451,6 +455,18 @@ mod tests {
             .collect();
         assert!(plain_text.contains("x1"), "{plain_text:?}");
         assert!(out.iter().any(|(s, t)| s == "2" && *t == Tok::Number));
+    }
+
+    /// Хвост строки берётся срезом, а не копией: со сборкой `String` на каждом
+    /// шаге строка из пунктуации разбиралась квадратично (80 000 знаков — 2 с).
+    #[test]
+    fn long_punctuation_line_is_linear() {
+        let line = "!".repeat(80_000);
+        let mut h = Highlighter::new(Lang::Rust);
+        let t = std::time::Instant::now();
+        let out = h.highlight_line(&line);
+        assert_eq!(out.iter().map(|(s, _)| s.len()).sum::<usize>(), 80_000);
+        assert!(t.elapsed().as_secs() < 1, "{:?}", t.elapsed());
     }
 
     #[test]

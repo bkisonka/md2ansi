@@ -8,7 +8,7 @@
 Прогоны 7–12 — по ЭКРАНУ (dev/vt.py восстанавливает строки и курсор):
 Esc и пакеты клавиш, изменение размера окна, строка статуса ровно в
 ширину терминала, курсор в клетках (табы, широкие символы), файлы с CRLF,
-формулы в живом превью, перенос строк в панели правки.
+нарисованные формулы в живом превью, перенос строк в панели правки.
 По подстрокам этого не проверить: кадр — это адресация курсора и текст.
 
 Запуск: python3 -I dev/tui-e2e.py
@@ -89,12 +89,12 @@ def key(fd, buf, seq, pause=0.35):
 class Screen:
     """Сессия --tui в pty заданного размера + восстановленный экран."""
 
-    def __init__(self, path, rows, cols):
+    def __init__(self, path, rows, cols, flags=()):
         self.rows, self.cols = rows, cols
         pid, fd = pty.fork()
         if pid == 0:
             os.environ["TERM"] = "xterm-256color"
-            os.execvp(BIN, [BIN, "--tui"] + ([path] if path else []))
+            os.execvp(BIN, [BIN, "--tui"] + list(flags) + ([path] if path else []))
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.pid, self.fd = pid, fd
         self.vt = VT(rows, cols)
@@ -177,8 +177,8 @@ def fresh_dir():
     os.makedirs(HOME_TEST)
 
 
-def open_screen(name, rows=24, cols=80):
-    s = Screen(HOME_TEST + "/" + name if name else None, rows, cols)
+def open_screen(name, rows=24, cols=80, flags=()):
+    s = Screen(HOME_TEST + "/" + name if name else None, rows, cols, flags)
     s.pump(2.0, 0.3)
     return s
 
@@ -335,15 +335,17 @@ def crlf_run(results):
 
 
 def math_run(results):
-    """Одиннадцатый прогон: формулы в живом превью. Инлайн-формула — одно
-    слово: переносится только целиком (панель превью уже абзаца). Блок $$
-    — дословно, с отступом. Непарный `$` считает линтер, и закрывающий
-    доллар, допечатанный вживую, находку снимает. Счётчик виден в строке
+    """Одиннадцатый прогон: формулы в живом превью. Инлайн-формула нарисована
+    в строке абзаца (степени и индексы — знаками Unicode) и переносится по
+    своим пробелам, как любой текст. Блок $$ — картинка: у дроби числитель
+    над чертой, знаменатель под ней, целиком по центру панели. Непарный `$`
+    считает линтер, и закрывающий доллар, допечатанный вживую, находку
+    снимает — формула закрывается и тут же рисуется. Счётчик виден в строке
     режима — она приходит на место стартовой подсказки после первой правки."""
     fresh_dir()
     open(HOME_TEST + "/math.md", "w").write(
         "Дискриминант и корни уравнения $ax^2 + bx + c = 0$ далее\n"
-        "$$\nx' = 42\n$$\n"
+        "$$\n\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}\n$$\n"
         "оборванная формула $x\n")
     s = open_screen("math.md")
     split = (s.cols - 1) // 2 + 1          # правая панель — за разделителем
@@ -351,37 +353,126 @@ def math_run(results):
     def preview(y):
         return s.vt.cells(y, split, s.cols)
 
-    # превью сверху вниз: абзац в две строки, пустая, блок, пустая, абзац
+    # превью сверху вниз: абзац в две строки, пустая, картинка дроби в четырёх
+    # строках, пустая, абзац
     rows = [preview(y) for y in range(s.rows)]
     status = s.rows - 1
-    ok_preview = (
-        preview(0) == "Дискриминант и корни уравнения"
-        and preview(1) == "$ax^2 + bx + c = 0$ далее"
+    results["формулы: инлайн-формула нарисована в строке абзаца"] = (
+        rows[0].startswith("Дискриминант и корни уравнения ax² + bx")
+        and rows[1] == "+ c = 0 далее"
+        and "$" not in rows[0] + rows[1]
     )
-    results["формулы: инлайн-формула перенесена в превью целиком"] = ok_preview
-    results["формулы: блок $$ — дословно, с отступом"] = (
-        preview(3) == "    x' = 42" and "$$" not in "\n".join(rows)
+    picture = [r.strip() for r in rows[3:7]]
+    # колонка, где в строке картинки начинается текст; нет — −1, проверка падает
+    col = lambda y, needle: rows[y].find(needle)  # noqa: E731
+    lead = col(5, "─")
+    results["формулы: блок $$ — дробь с чертой, по центру панели"] = (
+        picture == ["────────", "−b ± ╲╱b² − 4ac", "─" * 17, "2a"]
+        and lead > 0
+        # числитель над чертой, черта корня — над подкоренным выражением,
+        # знаменатель под чертой: все на местах
+        and col(4, "−b") == lead + 1
+        and col(3, "─") == lead + 8
+        and col(4, "╲╱") + 2 == lead + 8
+        and col(6, "2a") == lead + 7
+        and "$$" not in "\n".join(rows)
     )
     # в конец последней строки с текстом; формула остаётся оборванной. Down идёт
-    # по ЭКРАННЫМ строкам (первая строка документа переносится), поэтому идём
-    # до упора — в хвостовую пустую строку — и на экранную строку вверх
-    s.send(b"\x1bOB" * 8, 0.6)
+    # по ЭКРАННЫМ строкам (строки документа переносятся в панели правки),
+    # поэтому идём до упора — в хвостовую пустую строку — и на экранную вверх
+    s.send(b"\x1bOB" * 12, 0.8)
     s.send(b"\x1bOA", 0.4)
     s.send(b"\x1bOF", 0.4)
     s.send(b"y", 0.5)
     results["формулы: непарный `$` — в счётчике линтера"] = (
-        "проблем: 1" in s.row(status) and preview(5) == "оборванная формула $xy"
+        "проблем: 1" in s.row(status) and preview(8) == "оборванная формула $xy"
     )
     s.send(b"$", 0.5)
-    results["формулы: закрытая вживую формула снимает находку линтера"] = (
-        "проблем" not in s.row(status) and preview(5) == "оборванная формула $xy$"
+    results["формулы: закрытая вживую формула снята линтером и нарисована"] = (
+        "проблем" not in s.row(status) and preview(8) == "оборванная формула xy"
     )
     if not all(res for name, res in results.items() if name.startswith("формулы:")):
         print("--- формулы: превью и статус (в конце прогона) ---")
-        for y in range(6):
+        for y in range(10):
             print(repr(preview(y)))
         print(repr(s.row(status)))
     s.kill()
+
+
+def bracket_run(results):
+    """Тринадцатый прогон: запись LaTeX и флаги формул в живом превью.
+    `\\(...\\)` нарисована в строке абзаца, блок `\\[ … \\]` — картинкой;
+    пробелы внутри выключной пары — в абзаце строкой, на своей строке
+    картинкой, одинаково для скобок и долларов.
+    С `--ascii-indices` степени и индексы записью `^` и `_`, с
+    `--math=source` превью показывает исходник: раньше TUI оба флага молча
+    игнорировал."""
+    fresh_dir()
+    open(HOME_TEST + "/latex.md", "w").write(
+        "Площадь \\(S = \\pi r^2\\) и корни \\(x_1 + x_2\\)\n"
+        "\n"
+        "\\[\n\\frac{a + b}{c}\n\\]\n")
+    open(HOME_TEST + "/spaced.md", "w").write(
+        "Энергия \\[ E = mc^2 \\], скорость $$ v = gt $$.\n"
+        "\n"
+        "\\[ \\frac{a + b}{c} \\]\n")
+    # пара $$ пересекает строки абзаца: одинокая $$ закрывает её, а не
+    # открывает новый блок — раньше здесь были warn и error линтера
+    open(HOME_TEST + "/multiline.md", "w").write(
+        "До.\n$$\\frac{a + b}{c}\n$$\nПосле.\n")
+    split = (80 - 1) // 2 + 1          # правая панель — за разделителем
+
+    def rows_of(name="latex.md", flags=()):
+        s = open_screen(name, flags=flags)
+        rows = [s.vt.cells(y, split, s.cols) for y in range(s.rows)]
+        s.kill()
+        return rows
+
+    rows = rows_of()
+    results["запись LaTeX: \\(…\\) нарисована в строке абзаца"] = (
+        rows[0].strip() == "Площадь S = πr² и корни x₁ + x₂"
+    )
+    # колонка, где в строке картинки начинается текст; нет — −1, проверка падает
+    col = lambda y, needle: rows[y].find(needle)  # noqa: E731
+    rule = col(3, "─")
+    results["запись LaTeX: блок \\[ … \\] — дробь с чертой, по центру панели"] = (
+        rows[2].strip() == "a + b" and rows[3].strip() == "───────"
+        and rows[4].strip() == "c" and rule > 0
+        and col(2, "a + b") == rule + 1 and col(4, "c") == rule + 3
+        and "\\[" not in "\n".join(rows)
+    )
+    rows = rows_of(flags=["--ascii-indices"])
+    results["--ascii-indices в превью: степени и индексы записью"] = (
+        rows[0].strip() == "Площадь S = πr^2 и корни x_1 + x_2"
+    )
+    rows = rows_of(flags=["--math=source"])
+    results["--math=source в превью: исходник LaTeX как есть"] = (
+        rows[0].startswith("Площадь \\(S = \\pi r^2\\)")
+    )
+
+    # пробелы внутри выключных пар: в абзаце с текстом — строкой, на своей
+    # строке — картинкой; одинаково для скобок и для долларов
+    rows = rows_of("spaced.md")
+    results["выключная пара с пробелами в абзаце: строкой — и \\[…\\], и $$…$$"] = (
+        rows[0].strip() == "Энергия E = mc², скорость v = gt."
+    )
+    results["выключная пара с пробелами на своей строке: картинка"] = (
+        rows[2].strip() == "a + b" and rows[3].strip() == "───────"
+        and rows[4].strip() == "c" and "\\[" not in "\n".join(rows)
+    )
+    rows = rows_of("spaced.md", ["--math=source"])
+    results["--math=source в превью: пара с пробелами — исходник как есть"] = (
+        rows[0].startswith("Энергия \\[ E = mc^2 \\]")
+    )
+
+    # пара $$ на нескольких строках абзаца: блок, текст до и после — свои
+    # абзацы; в строке статуса нет счётчика проблем
+    rows = rows_of("multiline.md")
+    results["пара $$ на нескольких строках абзаца: блок, абзац разорван"] = (
+        rows[0].strip() == "До." and rows[2].strip() == "a + b"
+        and rows[3].strip() == "───────" and rows[4].strip() == "c"
+        and rows[6].strip() == "После." and "$$" not in "\n".join(rows)
+    )
 
 
 def wrap_run(results):
@@ -734,6 +825,7 @@ def main():
     crlf_run(results)
     math_run(results)
     wrap_run(results)
+    bracket_run(results)
 
     ok = True
     for name, res in results.items():

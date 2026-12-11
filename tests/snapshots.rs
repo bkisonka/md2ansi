@@ -3,6 +3,7 @@
 //! осознанного изменения стилей (палитра — константы в src/ansi.rs).
 
 use md2ansi::ansi::{ColorMode, Profile};
+use md2ansi::math::{MathMode, Scripts};
 use support::json::parse_examples;
 
 mod support;
@@ -14,6 +15,8 @@ fn opts_for(profile: Profile) -> RenderOpts {
         width: 60,
         wrap: true,
         osc8: false,
+        math: MathMode::Render,
+        scripts: Scripts::Unicode,
     }
 }
 
@@ -132,8 +135,8 @@ fn text_profile_never_emits_escapes() {
     }
 }
 
-/// Математическая фикстура в текстовом профиле (тот же вывод, что у mc):
-/// разметка формул дословна, и перенос разрывает формулу только когда она
+/// Математическая фикстура в режиме исходника: разметка формул дословна, и
+/// перенос разрывает формулу только когда она
 /// сама шире строки. Ширина перебирается от минимума до 120 колонок.
 #[test]
 fn math_fixture_keeps_formulas_whole() {
@@ -148,15 +151,25 @@ fn math_fixture_keeps_formulas_whole() {
         ("$\\alpha + \\beta = \\gamma$", 2),
         ("$a + b$", 0),
         ("$x$", 0),
+        ("\\(\\pi r^2\\)", 0),
+        ("$w^{q}$", 0),
+        ("$b_1$", 0),
+        ("$y_i$", 0),
+        ("$X_2$", 0),
+        ("$e^{x^2}$", 0),
+        ("\\[ E = mc^2 \\]", 0),
+        ("$$ x^2 $$", 0),
     ];
     let blocks = [
         "\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
         "(x + y)^2 = x^2 + 2xy + y^2",
         "x' = f(x'') + 42",
+        "\\frac{a + b}{c}",
     ];
     for width in 8..=120usize {
         let opts = RenderOpts {
             width,
+            math: MathMode::Source,
             ..opts_for(Profile::Text)
         };
         let out = render(&html, &opts);
@@ -187,12 +200,72 @@ fn math_fixture_keeps_formulas_whole() {
         &html,
         &RenderOpts {
             wrap: false,
+            math: MathMode::Source,
             ..opts_for(Profile::Text)
         },
     );
     assert!(out.contains("кофе $3 и чай $5, US$5 и CA$10."));
     assert!(out.contains("У меня есть $5 and $10 в кармане."));
     assert!(out.contains("Экранированный доллар: $5. Код-спан: $x$."));
+    // скобки с пробелом и вокруг ссылки — не формулы: обычный текст
+    assert!(out.contains("Не формула: ( x) и ( x ) — пробел после скобки; [x](y)"));
+    // выключная пара с пробелами — формула: исходник дословно
+    assert!(out.contains("\\[ E = mc^2 \\] и $$ x^2 $$"));
+}
+
+/// Та же фикстура с нарисованными формулами (текстовый профиль — тот же
+/// вывод, что у mc): ни одного разделителя `$`, строки не шире терминала.
+/// Что не влезло раскладкой и строкой — выходит исходником этой формулы.
+#[test]
+fn math_fixture_renders_within_width() {
+    use md2ansi::width::str_width;
+    let html = md2ansi::parse_markdown(&fixture_md("math"));
+    let source = [
+        "\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+        "(x + y)^2 = x^2 + 2xy + y^2",
+        "x' = f(x'') + 42",
+        "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+        "\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}",
+        "\\frac{a + b}{c}",
+    ];
+    for width in 8..=120usize {
+        let opts = RenderOpts {
+            width,
+            ..opts_for(Profile::Text)
+        };
+        let out = render(&html, &opts);
+        assert!(!out.contains('\x1b'), "width {width}");
+        // ни одна формула не вышла исходником (цены и код-спан — не формулы)
+        for raw in [
+            "$ax^2", "$a^2", "$$E", "$\\alpha", "$a + b$", "\\pi r^2", "\\[ E", "$$ x^2",
+        ] {
+            assert!(
+                !out.contains(raw),
+                "width {width}: формула {raw:?} вышла исходником:\n{out}"
+            );
+        }
+        // у края терминала (ширина ниже 8 клеток с отступом пункта) строки
+        // выходят за край и без формул — там проверяем только отсутствие паник
+        if width >= 12 {
+            for line in out.lines() {
+                assert!(
+                    str_width(line) <= width
+                        || source.contains(&line.trim_start_matches("> ").trim()),
+                    "width {width}: строка шире терминала: {line:?}\n{out}"
+                );
+            }
+        }
+    }
+    // широкому терминалу видна раскладка, а не исходник
+    let out = render(
+        &html,
+        &RenderOpts {
+            width: 60,
+            ..opts_for(Profile::Text)
+        },
+    );
+    assert!(out.contains("╲╱b² − 4ac") && out.contains("────"), "{out}");
+    assert!(!out.contains("\\frac"), "{out}");
 }
 
 /// Границы стилей не разрывают слово и не вставляют пробелы.
@@ -235,6 +308,8 @@ fn wrapping_basics() {
         width: 20,
         wrap: false,
         osc8: false,
+        math: MathMode::Render,
+        scripts: Scripts::Unicode,
     };
     let out = render(&html, &no_wrap);
     assert_eq!(out.lines().count(), 1, "--no-wrap держит одну строку");
