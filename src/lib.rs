@@ -29,5 +29,8 @@ mod unipunct;
 mod util;
 pub mod width;
 
+/// Маска дословных зон и отчёт о формулах — то, что `lint` и `fix` принимают
+/// от `MdParser::parse_with_mask`.
+pub use blocks::{Mask, MathLine, Unpaired};
 pub use parser::parse_markdown;
 pub use parser::MdParser;
