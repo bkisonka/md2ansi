@@ -178,7 +178,8 @@ pkg install mc        # FreeBSD, DragonFly BSD, от root
 pkg_add mc            # OpenBSD, NetBSD, от root
 ```
 
-Секция в `mc.ext.ini` описана в README, в разделе «Midnight Commander».
+Секция в `mc.ext.ini` описана в [README.ru.md](README.ru.md), в разделе
+«Midnight Commander».
 Путь к бинарнику в ней — тот, что получился при установке:
 `~/.cargo/bin/md2ansi` из crates.io или `~/.local/bin/md2ansi` из исходников.
 

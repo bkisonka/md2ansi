@@ -1,49 +1,51 @@
 # md2ansi
 
-md2ansi превращает Markdown в текст для терминала: читает файл или поток
-со стандартного ввода, разбирает разметку и печатает её так, как она должна
-выглядеть на экране. Заголовки выделяются, списки получают маркеры, таблицы
-выстраиваются в колонки, код подсвечивается, а формулы LaTeX рисуются знаками
-Unicode — дробью с чертой, корнем с крышей, степенями и индексами.
+md2ansi turns Markdown into text for the terminal: it reads a file or standard
+input, parses the markup, and prints it the way it should look on screen.
+Headings stand out, lists get their markers, tables line up in columns, code is
+highlighted, and LaTeX formulas are drawn with Unicode characters — fractions
+with a bar, roots with an overline, superscripts and subscripts.
 
-Это один исполняемый файл, собранный только из стандартной библиотеки Rust.
-Ему не нужны ни интерпретатор, ни шрифты, ни графическое окружение: он
-работает через ssh, в конвейере, внутри `less -R` и во встроенном просмотрщике
-Midnight Commander. Если терминал не умеет цвет, md2ansi это замечает и
-выдаёт текст без escape-последовательностей; если не умеет и этого, вы
-получаете просто аккуратно свёрстанный текст.
+It is a single executable built from the Rust standard library alone. It needs
+no interpreter, no fonts, and no graphical environment: it works over ssh, in a
+pipeline, inside `less -R`, and in the built-in viewer of Midnight Commander.
+If the terminal cannot do color, md2ansi notices and prints text without escape
+sequences; if it cannot do even that, you still get neatly laid-out text.
 
-## Зачем это нужно
+[Русская версия](README.ru.md)
 
-Markdown удобно писать, но читать его в терминале неудобно: исходник
-с решётками, звёздочками и таблицами из вертикальных черт приходится
-разбирать глазами. Графические просмотрщики решают задачу только на машине
-с рабочим столом, а на сервере, в `ssh`-сессии или в файловом менеджере
-остаётся либо исходник, либо случайный вывод.
+## Why
 
-md2ansi занимает нишу фильтра, как `cat` или `highlight`: он ничего не хранит,
-не требует настроек и не открывает окон. Его можно поставить последним звеном
-конвейера, отдать ему файл из Midnight Commander или править документ прямо
-в нём — с живым превью справа.
+Markdown is convenient to write but inconvenient to read in a terminal: a source
+full of hash marks, asterisks, and tables made of vertical bars has to be
+deciphered by eye. Graphical viewers solve the problem only on a machine that
+has a desktop; on a server, in an `ssh` session, or in a file manager you are
+left with either the source or makeshift output.
 
-Разметку разбирает порт парсера веб-редактора [mdreader](https://github.com/bkisonka/mdreader):
-CommonMark 0.31.2 с таблицами и зачёркиванием из GFM. Соответствие проверяется
-официальным набором примеров на каждой сборке, поэтому поведение предсказуемо
-везде, где Markdown уже знаком читателю.
+md2ansi fills the niche of a filter, like `cat` or `highlight`: it stores
+nothing, needs no configuration, and opens no windows. It can be the last link
+of a pipeline, it can take a file from Midnight Commander, or you can edit a
+document right in it — with a live preview on the right.
 
-## Установка
+The markup is parsed by a port of the parser of the
+[mdreader](https://github.com/bkisonka/mdreader) web editor: CommonMark 0.31.2
+with tables and strikethrough from GFM. Conformance is verified against the
+official example suite on every build, so the behavior is predictable wherever
+the reader already knows Markdown.
 
-Проще всего — из crates.io: нужен только Rust 1.70 или новее, остальное cargo
-делает сам:
+## Installation
+
+The easiest way is crates.io: all you need is Rust 1.70 or newer, and cargo
+does the rest:
 
 ```sh
 cargo install md2ansi
 md2ansi --version
 ```
 
-Бинарник окажется в `~/.cargo/bin`. Внешних зависимостей у проекта нет —
-ни библиотек, ни интерпретатора, ни шрифтов: только стандартная библиотека
-Rust. То же самое из исходников:
+The binary ends up in `~/.cargo/bin`. The project has no external dependencies
+— no libraries, no interpreter, no fonts: only the Rust standard library. The
+same from source:
 
 ```sh
 cargo build --release
@@ -51,23 +53,24 @@ mkdir -p ~/.local/bin
 install -m 755 target/release/md2ansi ~/.local/bin/md2ansi
 ```
 
-`install` задаёт права явно — `cp` применил бы к копии текущую маску доступа.
-Перед сборкой — из crates.io или из исходников — нужен инструментарий, и он
-зависит от системы:
+`install` sets the permissions explicitly — `cp` would apply the current umask
+to the copy. Before building, whether from crates.io or from source, you need a
+toolchain, and it depends on the system:
 
-| Система | Что понадобится |
+| System | What you need |
 |:--|:--|
-| macOS | Xcode Command Line Tools и Rust (rustup или Homebrew) |
-| Linux | `gcc` и Rust; для сервера без компилятора — статический бинарник |
-| FreeBSD, OpenBSD, NetBSD, DragonFly BSD | Rust из пакетов системы |
-| Windows | WSL: нативной сборки нет, внутри действует инструкция для Linux |
+| macOS | Xcode Command Line Tools and Rust (rustup or Homebrew) |
+| Linux | `gcc` and Rust; for a server without a compiler, a static binary |
+| FreeBSD, OpenBSD, NetBSD, DragonFly BSD | Rust from the system packages |
+| Windows | WSL: there is no native build, and the Linux instructions apply inside |
 
-Пошаговые команды, бинарник для сервера и Midnight Commander — в [install.md](install.md).
+Step-by-step commands, the static binary for a server, and Midnight Commander
+are covered in [install.md](install.md) (in Russian).
 
-## Первый запуск
+## First run
 
-Без аргументов md2ansi читает стандартный ввод, поэтому его удобно ставить
-в конец конвейера:
+With no arguments, md2ansi reads standard input, so it is handy at the end of a
+pipeline:
 
 ```sh
 md2ansi README.md
@@ -75,87 +78,90 @@ git diff | md2ansi
 md2ansi doc.md | less -R
 ```
 
-Если файлов несколько, перед каждым печатается заголовок с его именем.
-Прочерк вместо имени означает стандартный ввод, и его можно смешивать
-с файлами.
+If there are several files, a header with the file name is printed before each
+one. A dash instead of a name means standard input, and it can be mixed with
+files.
 
-Ширина берётся из переменной `COLUMNS`, а если её нет — из 80 колонок.
-Флаг `--width N` задаёт ширину явно, `--no-wrap` отключает перенос строк
-совсем (жёсткие разрывы `<br>` при этом работают). Слишком узкая ширина
-не запрещена — раскладка просто станет вырожденной, поэтому на практике
-меньше двадцати колонок задавать не стоит.
+The width is taken from the `COLUMNS` variable, or from 80 columns when the
+variable is not set. The `--width N` flag sets the width explicitly, and
+`--no-wrap` turns line wrapping off entirely (hard `<br>` breaks still work).
+An overly narrow width is not forbidden — the layout simply turns degenerate —
+so in practice there is little point in going below twenty columns.
 
-## Что вы увидите
+## What you will see
 
-Заголовки в цветных профилях получают цвет и жирность по уровню, а в текстовых
-подчёркиваются: первый — знаком равенства, второй — дефисами, остальные
-печатаются с решётками своего уровня, чтобы уровни различались и без
-атрибутов.
+In color profiles headings get their color and bold weight by level; in
+plain-text profiles they are underlined: the first with equals signs, the
+second with dashes, and the rest are printed with the hash marks of their
+level, so that the levels stay distinguishable without attributes.
 
-Текст переносится по словам; граница выделения (`**жирный**`, `` `код` ``)
-слово не разрывает, иначе запятая после жирного слова отрывалась бы от него
-пробелом. Слово, которое длиннее строки, режется по клеткам. Ширина считается
-в клетках терминала, а не в байтах: иероглифы и эмодзи занимают две клетки,
-табуляция в блоках кода раскрывается до четырёхколоночных позиций, а
-управляющие символы показываются обозначениями вроде `^M` и никогда
-не попадают на экран как есть.
+Text is wrapped at word boundaries, and the edge of an emphasis span
+(`**bold**`, `` `code` ``) never splits a word — otherwise the comma after a
+bold word would be torn away from it by a space. A word longer than a line is
+cut by cells. Width is measured in terminal cells, not bytes: CJK ideographs
+and emoji take two cells, tabs in code blocks expand to four-column stops, and
+control characters are shown as notations like `^M` and never reach the screen
+as is.
 
-Ссылка печатается текстом, а её адрес — подсказкой: в цветных профилях
-в скобках, в текстовых в угловых скобках. Перенос разрешён только перед
-подсказкой, поэтому адрес не разрывается посередине. Если терминал умеет
-гиперссылки OSC 8, флаг `--osc8` включает их вместо подсказки.
+A link is printed as text, and its address as a hint: in parentheses in color
+profiles, in angle brackets in plain-text ones. A line break is allowed only
+before the hint, so the address is never cut in the middle. If the terminal
+supports OSC 8 hyperlinks, the `--osc8` flag turns them on instead of the hint.
 
-Списки получают маркеры: в цветных профилях это `•` и номера, в текстовых —
-дефис, как в исходнике. Блоки кода подсвечиваются, если язык указан: ключевые
-слова, строки, комментарии и числа для rust, javascript и typescript, python,
-shell, go, c и c++, json; для незнакомого языка включается универсальный
-режим. Блок без языка не подсвечивается вовсе — угадывать язык по содержимому
-значит ошибаться. Таблицы в цветных профилях обводятся рамкой, а в текстовых
-выстраиваются колонками с выравниванием по `:---`, `:---:` и `---:`.
+Lists get markers: in color profiles these are `•` and numbers, in plain-text
+profiles a dash, as in the source. Code blocks are highlighted when the language
+is given: keywords, strings, comments, and numbers for rust, javascript and
+typescript, python, shell, go, c and c++, json; for an unknown language a
+generic mode kicks in. A block without a language is not highlighted at all —
+guessing the language from the content means guessing wrong. Tables are boxed
+with a frame in color profiles and laid out in columns aligned by `:---`,
+`:---:`, and `---:` in plain-text ones.
 
-Картинка печатается подписью вида `[img: подпись]`; текст подписи берётся
-из `alt`. Сырой HTML показывается текстом, а не разбирается — это осознанное
-отклонение от CommonMark, унаследованное от референса: в терминале исполнять
-разметку негде, а прятать её от читателя было бы хуже.
+An image is printed as a caption of the form `[img: caption]`, with the caption
+text taken from `alt`. Raw HTML is shown as text, not parsed — a deliberate
+departure from CommonMark inherited from the reference implementation: in a
+terminal there is nowhere to execute markup, and hiding it from the reader would
+be worse.
 
-## Цвет
+## Color
 
-Цветовых режимов пять. Режим `text` не печатает ни одного escape-байта и
-предназначен для потребителей, которые показывают escape-последовательности
-как текст; режим `plain` убирает цвет, но оставляет атрибуты вроде жирного
-и подчёркивания; остальные три различаются числом оттенков.
+There are five color modes. The `text` mode does not print a single escape byte
+and is meant for consumers that display escape sequences as text; the `plain`
+mode removes color but keeps attributes such as bold and underline; the other
+three differ in the number of shades.
 
-| `--color` | Что получится |
+| `--color` | What you get |
 |---|---|
-| `auto` (по умолчанию) | решение принимается по окружению — таблица ниже |
-| `always` | truecolor независимо от того, куда направлен вывод |
-| `never` | `plain`: без цвета, атрибуты остаются |
-| `text` | без ANSI вообще; для просмотрщика mc и пайпов, которым нужен чистый текст |
-| `truecolor`, `256`, `16` | заданная палитра без деградации |
+| `auto` (default) | the decision is made from the environment — table below |
+| `always` | truecolor no matter where the output goes |
+| `never` | `plain`: no color, attributes stay |
+| `text` | no ANSI at all; for the mc viewer and pipelines that need clean text |
+| `truecolor`, `256`, `16` | the given palette, with no degradation |
 
-В режиме `auto` проверки идут сверху вниз, и срабатывает первая подошедшая.
-Запуск из встроенного просмотрщика mc даёт `text`. Непустой `NO_COLOR` или
-`TERM=dumb` дают `plain`, и то же происходит, когда вывод направлен не
-в терминал, а `CLICOLOR_FORCE` не задан. Если `COLORTERM` упоминает
-`truecolor` или `24bit`, включается truecolor; если `TERM` содержит
-`256color` — 256 цветов; живой терминал без подсказок получает скромные
-16 цветов.
+In `auto` mode the checks run top to bottom, and the first one that applies
+wins. Running from the built-in mc viewer gives `text`. A non-empty `NO_COLOR`
+or `TERM=dumb` gives `plain`, and the same happens when the output does not go
+to a terminal and `CLICOLOR_FORCE` is not set. If `COLORTERM` mentions
+`truecolor` or `24bit`, truecolor is turned on; if `TERM` contains `256color`,
+256 colors; a live terminal without hints gets a modest 16 colors.
 
-Палитра ролей — заголовки, код, маркеры, ссылки, рамки — задана константами
-в `src/ansi.rs`, её легко переписать под свою тему.
+The palette of roles — headings, code, markers, links, frames — is a set of
+constants in `src/ansi.rs`, easy to rewrite for your own theme.
 
-## Формулы
+## Formulas
 
-Формулы в Markdown — отдельная история: запись LaTeX понятна автору, но
-в терминале выглядит набором обратных слэшей и фигурных скобок. md2ansi
-рисует их знаками Unicode, без движка вроде KaTeX и без единой внешней
-зависимости. Терминал — не TeX: в нём нет ни шрифтов, ни размеров, поэтому
-запись переводится в то, что вообще способны передать клетки экрана.
-Числитель встаёт над чертой, знаменатель под ней, корень получает крышу,
-степени и индексы становятся надстрочными и подстрочными знаками, а если
-подходящего знака в Юникоде нет — встают над базой и под ней.
+Formulas in Markdown are a story of their own: LaTeX notation is clear to the
+author, but in a terminal it looks like a pile of backslashes and curly braces.
+md2ansi draws them with Unicode characters, with no engine such as KaTeX and
+not a single external dependency. A terminal is not TeX: it has neither fonts
+nor sizes, so the notation is translated into what screen cells can convey at
+all. The numerator stands above the bar, the denominator below it, the root
+gets an overline, superscripts and subscripts become superscript and subscript
+characters, and where Unicode has no suitable character, they stand above and
+below the base.
 
-Достаточно одной формулы, чтобы увидеть разницу. В исходнике она записана так:
+One formula is enough to see the difference. In the source it is written like
+this:
 
 ```md
 $$
@@ -163,7 +169,7 @@ x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 $$
 ```
 
-а в терминале шириной 60 выглядит так:
+and in a terminal 60 columns wide it looks like this:
 
 ```
                                ────────
@@ -172,398 +178,404 @@ $$
                               2a
 ```
 
-Инлайн-формула остаётся в строке абзаца и не ломает его: `$x^2 + y_1$`
-печатается как x² + y₁, `$\frac{a+b}{c}$` — как (a + b)/c, а
-`$\sum_{k=0}^n k$` — как ∑ₖ₌₀ⁿ k. Всё то же доступно в записи LaTeX:
-`\(...\)` для строки и `\[…\]` для выключной формулы — в абзаце они
-ведут себя так же, как формулы в долларах.
+An inline formula stays on the paragraph line and does not break it:
+`$x^2 + y_1$` is printed as x² + y₁, `$\frac{a+b}{c}$` as (a + b)/c, and
+`$\sum_{k=0}^n k$` as ∑ₖ₌₀ⁿ k. The same is available in LaTeX notation:
+`\(...\)` for the line and `\[…\]` for a display formula — inside a paragraph
+they behave just like dollar formulas.
 
-| Запись | Выключная (`$$`, забор `math`) | Инлайн (`$…$`) |
+| Notation | Display (`$$`, a `math` fence) | Inline (`$…$`) |
 |:--|:--|:--|
-| `\frac{a+b}{c}` | числитель над чертой, знаменатель под ней | `(a + b)/c` |
-| `\sqrt{x+1}`, `\sqrt[3]{x}` | крыша над подкоренным, показатель корня | `√(x + 1)`, `∛x` |
-| `x^2`, `x_i`, `x_{i+1}` | знаки Unicode; если знака нет хотя бы у одного символа — над и под базой | `x²`, `x₁`, `xᵢ₊₁` |
-| `w^{q}`, `x^{2q}` | надстрочной `q` в Юникоде нет: степень встаёт над базой | `w^q`, `x^(2q)` |
-| `\sum_{k=0}^{n}`, `\lim_{x\to 0}` | пределы сверху и снизу | `∑ₖ₌₀ⁿ`, `lim_(x → 0)` |
-| `\left(…\right)` | скобки тянутся на высоту содержимого | обычные скобки |
-| `\binom{n}{k}` | столбик в скобках | `C(n, k)` |
-| `pmatrix`, `bmatrix`, `vmatrix`, `Vmatrix` | матрица в своих скобках | `(a, b; c, d)` |
-| `cases` | фигурная скобка, варианты строками | `{x, a; y, b}` |
-| `aligned`, `align`, `gather`, `array` | строки друг под другом, выравнивание по `&` | `a = b; c = d` |
-| `\hat{x}`, `\bar{y}`, `\vec{v}` | объединяющий знак над буквой | то же |
-| `\overline{AB}`, `\underline{x}` | черта сверху или снизу | объединяющий знак над каждой буквой |
-| `\text{и}` | текст как написан, пробелы вокруг сохраняются | то же |
-| `\alpha`, `\le`, `\infty`, `\mathbb{R}` | знаки Unicode: α, ≤, ∞, ℝ | то же |
+| `\frac{a+b}{c}` | numerator above the bar, denominator below it | `(a + b)/c` |
+| `\sqrt{x+1}`, `\sqrt[3]{x}` | overline over the radicand, with the degree of the root | `√(x + 1)`, `∛x` |
+| `x^2`, `x_i`, `x_{i+1}` | Unicode characters; if at least one character has no replacement — above and below the base | `x²`, `x₁`, `xᵢ₊₁` |
+| `w^{q}`, `x^{2q}` | there is no superscript `q` in Unicode: the exponent stands above the base | `w^q`, `x^(2q)` |
+| `\sum_{k=0}^{n}`, `\lim_{x\to 0}` | limits above and below | `∑ₖ₌₀ⁿ`, `lim_(x → 0)` |
+| `\left(…\right)` | the parentheses stretch to the height of the content | ordinary parentheses |
+| `\binom{n}{k}` | a column in parentheses | `C(n, k)` |
+| `pmatrix`, `bmatrix`, `vmatrix`, `Vmatrix` | the matrix in its own delimiters | `(a, b; c, d)` |
+| `cases` | a brace, with the variants on separate lines | `{x, a; y, b}` |
+| `aligned`, `align`, `gather`, `array` | lines under one another, aligned by `&` | `a = b; c = d` |
+| `\hat{x}`, `\bar{y}`, `\vec{v}` | a combining character over the letter | same |
+| `\overline{AB}`, `\underline{x}` | a bar above or below | a combining character over each letter |
+| `\text{and}` | text as written, with the spaces around it kept | same |
+| `\alpha`, `\le`, `\infty`, `\mathbb{R}` | Unicode characters: α, ≤, ∞, ℝ | same |
 
-### Что считается формулой
+### What counts as a formula
 
-Инлайн-формулой считается `$…$` в абзаце, заголовке, цитате, пункте списка,
-ячейке таблицы и в тексте ссылки. Правила разделителей повторяют Pandoc,
-и заодно отсекают цены: сразу после открывающего доллара должен стоять
-непробельный символ, закрывающим считается первая же серия долларов,
-перед ней тоже нужен непробельный символ, а сразу после неё не должно быть
-цифры. Поэтому `$ax^2 + bx + c = 0$` — формула, а `US$5 и CA$10`,
-`$100 и $200` и `$5 and $10` остаются текстом. Серия из трёх и более долларов
-и одиночный доллар без пары — тоже текст. Формула может занимать несколько
-строк исходника, а внутри код-спанов и заборов кода доллары не ищутся:
-`\$` — экранированный доллар.
+An inline formula is `$…$` in a paragraph, heading, quote, list item, table
+cell, or link text. The delimiter rules repeat those of Pandoc and, along the
+way, screen out prices: the character right after the opening dollar must be a
+non-space one, the first following run of dollars is taken as the closing one,
+a non-space character is required before it as well, and no digit may follow
+it immediately. That is why `$ax^2 + bx + c = 0$` is a formula, while
+`US$5 and CA$10`, `$100 and $200`, and `$5 and $10` stay plain text. A run of
+three or more dollars and a lone dollar without a pair are text as well. A
+formula may span several lines of the source, and dollars are not looked for
+inside code spans or code fences: `\$` is an escaped dollar.
 
-Правило «первая же серия» не даёт неудавшейся формуле проглотить соседнюю.
-В строке `Цена $5 и $10, а формула $x + y$ здесь` формула ровно одна: у `$5`
-первым встречается доллар после пробела, и на этом поиск закрывающего
-заканчивается.
+The "first following run" rule keeps a failed formula from swallowing its
+neighbor. In `The price is $5 and $10, and the formula $x + y$ is here` there
+is exactly one formula: for `$5` the first dollar met is the one that comes
+after a space, and the search for the closing one ends there.
 
-Выключная пара записывается как `$$…$$` или `\[…\]`. В отличие от строки,
-пробелы вокруг содержимого здесь разрешены, и `$$ E = mc^2 $$` — формула;
-пара из одних пробелов остаётся текстом, а цифра сразу после закрывающей
-пары долларов снова означает цену. Дальше важно то, где стоит пара, и для
-скобок правило то же. На одной строке с текстом она печатается в строке,
-как инлайн-формула, и абзац не рвёт: `\[ E = mc^2 \]` внутри абзаца
-остаётся в его строке. Занимает строку целиком или несколько строк —
-становится блоком-картинкой, и абзац разрывается вокруг неё, как если бы
-автор поставил пустые строки:
+The delimiters of a display formula are written as `$$…$$` or `\[…\]`. Unlike
+the inline case, spaces around the content are allowed here, and
+`$$ E = mc^2 $$` is a formula; a pair that holds nothing but spaces stays text,
+and a digit right after the closing dollar pair again means a price. What
+matters next is where the pair stands, and the rule is the same for the
+brackets. On the same line as text it is printed in the line, like an inline
+formula, and does not break the paragraph: `\[ E = mc^2 \]` inside a paragraph
+stays on the paragraph's line. When it takes a whole line or several lines, it
+becomes a picture block, and the paragraph is broken around it, as if the
+author had put blank lines:
 
 ```md
-Текст до.
+Text before.
 $$x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 $$
-Текст после.
+Text after.
 ```
 
-Блоком формулы считается также строка, начинающаяся с `$$` или `\[`
-(допускается отступ до трёх пробелов, в цитате и пункте — после их префикса).
-Ведёт он себя как забор кода: содержимое дословно, пустые строки внутри
-сохраняются, незакрытый блок тянется до конца контейнера. Одиночная строка
-`$$` внутри абзаца может и открыть блок, и закрыть пару, начатую строками
-выше, — так же, как это делает `\]`. Забор кода с языком `math` — тот же блок,
-только без подсветки.
+A line that starts with `$$` or `\[` also counts as a formula block (up to
+three spaces of indent are allowed, and in a quote or a list item it comes
+after their prefix). The block behaves like a code fence: the content is
+verbatim, blank lines inside are preserved, and an unclosed block extends to
+the end of its container. A lone `$$` line inside a paragraph can either open
+a block or close a pair started by earlier lines — exactly as `\]` does. A code
+fence with the language `math` is the same block, only without highlighting.
 
-Запись `\(...\)` и `\[…\]` распознаётся наравне с долларами, но строже: здесь
-учитывается, что те же символы люди пишут, когда хотят показать литеральные
-скобки. Открывающая `\(` должна стоять вплотную к содержимому, поэтому
-`\(x\)` — формула, а `\( x\)` — текст. Содержимое не может быть пустым.
-За закрывающей `\]` не должно стоять `(` или `\(`, иначе это скобки вокруг
-ссылки: `\[x\](y)` печатается как есть. Пробел перед закрывающей и цифра
-после неё формуле не мешают — цен со скобками не бывает.
+The `\(...\)` and `\[…\]` notation is recognized on a par with dollars, but
+more strictly: it is taken into account here that people type the same
+characters when they want to show literal brackets. The opening `\(` must sit
+right against the content, so `\(x\)` is a formula and `\( x\)` is text. The
+content cannot be empty. After the closing `\]` there must be no `(` or `\(`,
+otherwise these are brackets around a link: `\[x\](y)` is printed as is. A
+space before the closing delimiter and a digit after it do not stop it from
+being a formula — there is no such thing as a price in brackets.
 
-Если нужны именно литеральные скобки, есть два способа: код-спан
-`` `[Enter]` `` или `\\[Enter\\]`.
+When literal brackets are what you need, there are two ways: a code span
+`` `[Enter]` `` or `\\[Enter\\]`.
 
-Окружения LaTeX (`\begin{equation}`, `align`, `gather` и прочие) на верхнем
-уровне не распознаются: оберните их в `$$…$$` или `\[…\]` — внутри блока
-они работают.
+LaTeX environments (`\begin{equation}`, `align`, `gather`, and the like) are
+not recognized at the top level: wrap them in `$$…$$` or `\[…\]` — inside a
+block they work.
 
-### Как рисуется
+### How formulas are drawn
 
-Выключная формула печатается построчно, целиком по центру свободной ширины
-(в цитате и пункте — по центру их ширины) и отделяется пустыми строками.
-В заголовке и ячейке таблицы блоку неоткуда встать, поэтому там формула
-рисуется в строку.
+A display formula is printed line by line, centered as a whole in the available
+width (in a quote or a list item, centered in their width) and set off by blank
+lines. In a heading or a table cell there is nowhere for a block to stand, so
+there the formula is drawn on a single line.
 
-Степени и индексы становятся знаками Unicode, если замена есть у каждого
-символа индекса: `x²`, `yᵢ`, `X₂`, `a₁₁`, `xⁿ⁺¹`. Достаточно одного символа
-без замены, чтобы весь индекс пошёл записью `^` и `_`: `w^q`, `X_(AB)`,
-`x^(2q)`; в выключной формуле такая степень встаёт над базой, а индекс —
-под ней. Вложенный индекс знаками не передаётся: `e^{x^2}` печатается как
-`e^(x²)`, иначе читалось бы как (eˣ)². Таблица замен явная и сверена
-с Юникодом: надстрочные строчные латинские есть все, кроме `q`, заглавных
-девятнадцать из двадцати шести, подстрочных семнадцать строчных.
+Superscripts and subscripts become Unicode characters when every character of
+the index has a replacement: `x²`, `yᵢ`, `X₂`, `a₁₁`, `xⁿ⁺¹`. One character
+without a replacement is enough to send the whole index into the `^` and `_`
+notation: `w^q`, `X_(AB)`, `x^(2q)`; in a display formula such a superscript
+stands above the base and such a subscript below it. A nested index is not
+expressed with characters: `e^{x^2}` is printed as `e^(x²)`, otherwise it would
+read as (eˣ)². The replacement table is explicit and checked against Unicode:
+every superscript lowercase Latin letter except `q`, nineteen of the
+twenty-six capitals, and seventeen lowercase subscripts.
 
-Флаг `--ascii-indices` отключает знаки совсем и всегда печатает `x^2` и `y_1`.
-Он нужен для шрифтов, где `⁴` рисуется ромбиком: терминал не сообщает, что
-глифа не оказалось, и заметить это может только человек.
+The `--ascii-indices` flag turns the characters off altogether and always
+prints `x^2` and `y_1`. It is for fonts in which `⁴` is drawn as a diamond: the
+terminal does not report that a glyph is missing, and only a human can notice.
 
-Интервалы расставляются по правилам TeX, а не по пробелам исходника,
-поэтому `$a+b$` и `$a + b$` выглядят одинаково. Пробелы и табуляция внутри
-формулы не значат ничего, кроме окружения `\text{…}`.
+`$a+b$` and `$a + b$` look the same, because spacing follows the rules of TeX
+rather than the spaces in the source. Spaces and tabs inside a formula mean
+nothing, except inside `\text{…}`.
 
-Если формула не влезает в ширину, она выходит одной строкой, как инлайн.
-Не влезла и она — печатается исходником, как написана: резать картинку
-по краю нельзя, она перестанет читаться.
+If a formula does not fit the width, it comes out on a single line, like an
+inline one. If that does not fit either, the source is printed as written: the
+picture must not be cut at the edge, it would stop being readable.
 
-Незнакомая команда не теряется: она остаётся как написана, вместе
-с аргументом в скобках (`$\textcolor{red}{x}$`). Сломанный исходник читается
-до конца: висячие `\right` и `\end`, обрезанная команда выходят текстом
-и не обрывают формулу.
+An unknown command is not lost: it stays as written, together with its argument
+in braces (`$\textcolor{red}{x}$`). A broken source is read to the end:
+dangling `\right` and `\end` and a truncated command come out as text and do not
+abort the formula.
 
-Внутри формулы действуют ещё два ограничения. Линтер и `--fix` внутрь
-не заглядывают: кавычка в формуле — не незакрытый код-спан, а пробел
-на стыке строк — не хвостовой. А в ячейке таблицы вертикальная черта внутри
-формулы делит ячейки, потому что таково правило таблиц GFM: пишите `\vert`
-или `\mid`.
+Two more restrictions apply inside a formula. The linter and `--fix` do not look
+inside: a backtick in a formula is not an unclosed code span, and a space at a
+line join is not trailing whitespace. And in a table cell a vertical bar inside
+a formula splits the cells, because that is the rule of GFM tables: write
+`\vert` or `\mid`.
 
-### Исходник: `--math=source`
+### Source: `--math=source`
 
-Флаг `--math=source` возвращает дословный вывод. Инлайн-формула печатается
-как инлайн-код — одним неразрывным словом, которое переносится только целиком;
-блок — как блок кода без языка, с отступом в четыре колонки и без
-разделителей. Режим нужен, когда формулу надо перенести из документа в LaTeX
-или когда рисунок мешает.
+The `--math=source` flag brings back verbatim output. An inline formula is
+printed as inline code — one unbreakable word that wraps only as a whole; a
+block is printed as a code block without a language, indented four columns and
+without delimiters. The mode is for when a formula has to be carried from the
+document into LaTeX, or when the picture gets in the way.
 
-В инлайн-формуле мягкий перенос строки и табуляция становятся одним пробелом,
-в блоке табуляция раскрывается до четырёхколоночных позиций, как в коде.
-Разметка внутри не разбирается: решётки, звёздочки, ссылки и entity остаются
-как написаны.
+In an inline formula a soft line break and a tab become a single space; in a
+block a tab expands to four-column stops, as in code. The markup inside is not
+parsed: hash marks, asterisks, links, and entities stay as written.
 
-Оборванные разделители ловит линтер, а в редакторе счётчик проблем
-показывает их сразу при вводе. Все правила формул собраны на одном листе —
-[formulas.md](formulas.md): его можно посмотреть через `md2ansi formulas.md`,
-открыть по F3 в mc или править в редакторе. Последний раздел файла сломан
-намеренно, чтобы было на чём проверять `--lint` и `--fix`.
+Dangling delimiters are caught by the linter, and in the editor the problem
+counter shows them as you type. All the formula rules are collected on a single
+sheet — [formulas.md](formulas.md) (in Russian): you can look at it with
+`md2ansi formulas.md`, open it with F3 in mc, or edit it in the editor. The
+last section of the file is broken on purpose, so that `--lint` and `--fix`
+have something to check.
 
-## Редактор: `--tui`
+## Editor: `--tui`
 
-Флаг `--tui` открывает редактор с живым превью: слева текст с номерами строк,
-справа — рендер, который обновляется после каждой правки. Превью следует
-за курсором, а строка статуса показывает файл, позицию, признак несохранённых
-изменений и число замечаний линтера.
+The `--tui` flag opens an editor with a live preview: the text with line
+numbers on the left, and on the right the render, which updates after every
+edit. The preview follows the cursor, and the status line shows the file, the
+position, an unsaved-changes flag, and the number of linter remarks.
 
 ```sh
-md2ansi --tui            # пустой буфер; файл выбирается по Ctrl+O
-md2ansi --tui note.md    # сразу с файлом
+md2ansi --tui            # empty buffer; the file is chosen with Ctrl+O
+md2ansi --tui note.md    # right away with the file
 ```
 
-Редактору нужен интерактивный терминал с обеих сторон. Если стандартный ввод
-или вывод перенаправлен (скрипт, конвейер, `</dev/null`), он скажет об этом
-и завершится с кодом 1 — для конвейеров есть обычные режимы рендера.
+The editor needs an interactive terminal on both ends. If standard input or
+output is redirected (a script, a pipeline, `</dev/null`), it says so and exits
+with code 1 — pipelines have the regular render modes.
 
-| Клавиши | Действие |
+| Keys | Action |
 |---|---|
-| `F5` или `Ctrl+R` | переключение между правкой и просмотром: в правке окно разделено, в просмотре рендер занимает всю ширину |
-| ввод текста | правка; кодировка UTF-8, `Tab` вставляет четыре пробела |
-| стрелки, `Home`, `End`, `PgUp`, `PgDn` в правке | навигация по экранным строкам: длинные строки перенесены, и курсор ходит по тому, что видно |
-| те же клавиши в просмотре | прокрутка рендера независимо от курсора |
-| `Ctrl+S` | сохранить файл; в безымянном буфере редактор спросит имя в строке статуса (пустой Enter — отмена) |
-| `Ctrl+Q` | выход; при несохранённых изменениях предупредит и выйдет по второму нажатию |
-| `Ctrl+O` | файловое дерево от каталога открытого файла, с фильтром по `.md`; печатайте, чтобы сузить фильтр — первый же символ заменит подставленный `.md`; `Enter` открывает или раскрывает, стрелки влево и вправо сворачивают и раскрывают, `..` поднимает на уровень выше |
-| `Ctrl+L` | перечитать размер терминала |
+| `F5` or `Ctrl+R` | switch between editing and viewing: in editing the window is split, in viewing the render takes the full width |
+| typing | editing; the encoding is UTF-8, `Tab` inserts four spaces |
+| arrows, `Home`, `End`, `PgUp`, `PgDn` while editing | navigation by screen lines: long lines are wrapped, and the cursor moves over what is visible |
+| the same keys while viewing | scrolling the render independently of the cursor |
+| `Ctrl+S` | save the file; in an unnamed buffer the editor asks for a name in the status line (an empty Enter cancels) |
+| `Ctrl+Q` | quit; with unsaved changes it warns and quits on the second press |
+| `Ctrl+O` | file tree from the directory of the open file, filtered by `.md`; type to narrow the filter — the first typed character replaces the suggested `.md`; `Enter` opens or expands, the left and right arrows collapse and expand, `..` goes one level up |
+| `Ctrl+L` | re-read the terminal size |
 
-Изменение размера окна ловится само: перерисовка происходит без нажатия
-клавиши. Минимальный размер — 6 строк на 20 колонок; в меньшем окне запуск
-откажет, но уже открытый редактор буфер не потеряет и продолжит работать
-в минимальном размере. `Esc` отдельного действия не имеет (выход — `Ctrl+Q`)
-и в текст ничего не вставляет. Файлы с концовками строк CRLF открываются
-и сохраняются с теми же концовками.
+A window resize is caught on its own: the redraw happens without a key press.
+The minimum size is 6 rows by 20 columns; in a smaller window the launch is
+refused, but an editor that is already open does not lose the buffer and keeps
+working at the minimum size. `Esc` has no action of its own (quit is `Ctrl+Q`)
+and inserts nothing into the text. Files with CRLF line endings are opened and
+saved with the same endings.
 
-Строки длиннее панели правки переносятся по словам, без горизонтальной
-прокрутки; слово длиннее панели режется по клеткам, а номер строки стоит
-только на первой экранной строке. Курсор считается в клетках, поэтому
-табуляция, кириллица, иероглифы и эмодзи не сбивают его позицию, а
-управляющие символы показываются обозначениями. Строка статуса никогда
-не бывает шире терминала: иначе терминал перенёс бы её и прокрутил экран,
-и верхняя строка документа пропала бы.
+Lines longer than the editing pane are wrapped at word boundaries, with no
+horizontal scrolling; a word longer than the pane is cut by cells, and the line
+number stands only on the first screen line. The cursor is counted in cells, so
+tabs, Cyrillic, CJK ideographs, and emoji do not throw off its position, and
+control characters are shown as notations. The status line is never wider than
+the terminal: otherwise the terminal would wrap it and scroll the screen, and
+the top line of the document would be lost.
 
-Флаги `--math` и `--ascii-indices` действуют и на превью, так что редактор
-можно настроить под свой шрифт и привычки.
+The `--math` and `--ascii-indices` flags apply to the preview too, so the
+editor can be tuned to your font and habits.
 
-Превью пересчитывается один раз на пакет ввода: пока клавиша зажата, за одно
-чтение приходит несколько символов, и кадр рисуется после того, как они
-применены. Документ размером в мегабайт пересобирается примерно за одну
-десятую секунды, обычная заметка — за считанные миллисекунды, поэтому
-правка ощущается как правка, а не как ожидание. Замеры и бюджет лежат
-в `tests/bench_big.rs`.
+The preview is recomputed once per input batch: while a key is held down,
+several characters arrive in one read, and the frame is drawn after they have
+been applied. A one-megabyte document is rebuilt in about a tenth of a second,
+an ordinary note in a few milliseconds, so editing feels like editing and not
+like waiting. The measurements and the budget are in `tests/bench_big.rs`.
 
 ## Midnight Commander
 
-Встроенный просмотрщик mc не разбирает ANSI: escape-последовательность он
-печатает как текст, поэтому вместо заголовка на экране оказывается служебный
-мусор:
+The built-in mc viewer does not understand ANSI: it prints an escape sequence
+as text, so instead of a heading the screen shows junk:
 
 ```
-.[1;38;2;96;175;255mЗаголовок.[0m
+.[1;38;2;96;175;255mHeading.[0m
 ```
 
-Поэтому md2ansi узнаёт этот просмотрщик сам и выдаёт для него чистый текст:
-заголовки подчёркнуты, списки и таблицы выровнены, ни одного escape-байта
-в выводе.
+That is why md2ansi recognizes this viewer by itself and produces clean text
+for it: headings are underlined, lists and tables are aligned, and there is not
+a single escape byte in the output.
 
-Узнавание идёт по окружению: для команды `%view` mc задаёт переменную
-`MC_EXT_FILENAME`, а все её потоки — трубы. Явно заданная палитра сильнее
-автоопределения, поэтому `--color=256` в рецепте просмотрщика покажет коды
-как текст (и `--mc` вместе с такой палитрой считается ошибкой). Ширину
-просмотрщика mc не передаёт, поэтому она берётся у настоящего терминала,
-а `--width N` работает как потолок.
+The recognition goes by the environment: for a `%view` command mc sets the
+variable `MC_EXT_FILENAME`, and all of its streams are pipes. An explicitly
+given palette is stronger than autodetection, so `--color=256` in a viewer
+recipe shows the codes as text (and `--mc` together with such a palette is an
+error). mc does not pass the viewer's width, so it is taken from the real
+terminal, and `--width N` works as an upper bound.
 
-Установка бинарника описана выше, в разделе «Установка». Секция для mc
-добавляется в пользовательский файл `~/.config/mc/mc.ext.ini`. Проще всего
-скопировать системный файл целиком и вставить секцию сразу после
-`[mc.ext.ini]`, но раньше системной `[markdown]`: если секция окажется ниже,
-файл откроется по системной, без рендера. Это тот же путь, который предлагает
-сам mc в меню F9 → Command → Edit extension file.
+Installing the binary is described above, in the "Installation" section. The
+section for mc is added to the user file `~/.config/mc/mc.ext.ini`. The easiest
+way is to copy the system file as a whole and paste the section right after
+`[mc.ext.ini]`, but before the system's `[markdown]`: if the section ends up
+lower, the file will open with the system one, without the render. It is the
+same path that mc itself offers in the menu F9 → Command → Edit extension file.
 
 ```sh
 cp /opt/homebrew/etc/mc/mc.ext.ini ~/.config/mc/mc.ext.ini   # macOS, Homebrew
 cp /etc/mc/mc.ext.ini ~/.config/mc/mc.ext.ini                # Debian, Ubuntu
 ```
 
-Путь к системному файлу зависит от системы и сборки: в других
-дистрибутивах и системах он другой. mc ищет файл в своём системном
-каталоге конфигурации, затем в каталоге данных, и оба показывает `mc -F`
-(блок System data, строки Config directory и Data directory). Можно
-обойтись без копирования: пока пользовательского файла нет, команда
-mc F9 → Command → Edit extension file сама создаёт его из системного.
+The path to the system file depends on the system and the build: in other
+distributions and systems it is different. mc looks for the file in its system
+configuration directory and then in its data directory; `mc -F` shows both
+(the System data block, the Config directory and Data directory lines). You can
+do without copying: as long as there is no user file, the command mc F9 →
+Command → Edit extension file creates it from the system one by itself.
 
 ```ini
-# вставить сразу после секции [mc.ext.ini] с Version=
+# paste right after the [mc.ext.ini] section with Version=
 [md]
-Regex=\\.mk?d$          # бэкслеши в ini удваиваются (требование glib)
+Regex=\\.mk?d$          # backslashes are doubled in ini (a glib requirement)
 RegexIgnoreCase=true
-View=%view{ascii} /Users/ВАШ_ЮЗЕР/.local/bin/md2ansi %f
+View=%view{ascii} /Users/YOUR_USER/.local/bin/md2ansi %f
 ```
 
-Путь к программе указывается полный: mc не обязан знать про `~/.cargo/bin`,
-куда бинарник кладёт `cargo install`, или про `~/.local/bin`.
-Домашний каталог в примерах записан как в macOS; в Linux это `/home/…`.
-После правки файла mc нужно перезапустить.
+The path to the program is given in full: mc has no obligation to know about
+`~/.cargo/bin`, where `cargo install` puts the binary, or about `~/.local/bin`.
+The home directory in the examples is written as in macOS; in Linux it is
+`/home/…`. After editing the file, mc needs to be restarted.
 
-Цвет в mc возможен только вне встроенного просмотрщика — внешним пейджером.
-Строка `Open=` в той же секции открывает рендер в `less` по Enter, и `q`
-возвращает в mc; F3 при этом остаётся встроенным просмотрщиком.
+Color in mc is possible only outside the built-in viewer — through an external
+pager. The `Open=` line in the same section opens the render in `less` on
+Enter, and `q` returns to mc; F3 remains the built-in viewer.
 
 ```ini
-Open=/Users/ВАШ_ЮЗЕР/.local/bin/md2ansi --color=always --width $(stty size | cut -d' ' -f2) %f | less -R
+Open=/Users/YOUR_USER/.local/bin/md2ansi --color=always --width $(stty size | cut -d' ' -f2) %f | less -R
 ```
 
-Правка по F4 заслуживает отдельного слова. Встроенный mcedit длинные строки
-не переносит: он обрезает их у края окна и предлагает горизонтальную
-прокрутку, а его «Wrap mode» завязан на фиксированную длину строки, а не
-на ширину окна. Поэтому `Edit=` ведёт в редактор md2ansi, который переносит
-строки по ширине панели и показывает живое превью; `Ctrl+Q` возвращает в mc.
+Editing by F4 deserves a separate word. The built-in mcedit does not wrap long
+lines: it cuts them at the window edge and offers horizontal scrolling, and its
+"Wrap mode" is tied to a fixed line length, not to the window width. That is
+why `Edit=` leads to the md2ansi editor, which wraps lines to the pane width
+and shows a live preview; `Ctrl+Q` returns to mc.
 
 ```ini
-Edit=/Users/ВАШ_ЮЗЕР/.local/bin/md2ansi --tui %f
+Edit=/Users/YOUR_USER/.local/bin/md2ansi --tui %f
 ```
 
-`Edit=` сильнее внутреннего редактора и работает даже при
-`use_internal_edit=true`. Без этой строки F4 открывает mcedit.
+`Edit=` takes precedence over the internal editor and works even with
+`use_internal_edit=true`. Without this line F4 opens mcedit.
 
-## Проверка и починка разметки
+## Checking and fixing markup
 
-Флаг `--lint` проверяет разметку и печатает отчёт с номерами строк. Строки
-внутри заборов кода, блоков формул и инлайн-формул не проверяются: их
-содержимое дословно, и замечания там были бы ложными. Какие строки
-дословные, знает парсер, поэтому линтер не заводит второго разбора.
+The `--lint` flag checks the markup and prints a report with line numbers.
+Lines inside code fences, formula blocks, and inline formulas are not checked:
+their content is verbatim, and remarks there would be false. The parser knows
+which lines are verbatim, so the linter does not run a second parse.
 
-Ошибками считаются отсутствие пробела после решёток заголовка, небезопасная
-или битая ссылка (например, `javascript:`), незакрытый блок кода и незакрытый
-блок формулы. Предупреждениями — хвостовые пробелы (кроме ровно двух: это
-жёсткий перенос), нечётное число обратных кавычек, несовпадение числа колонок
-в строке таблицы и непарный доллар. Кавычки код-спана, который пересекает
-строки, нечётными не считаются: это законный код, а не опечатка. Номера строк
-в отчёте считаются по тем же правилам, по которым текст делится на строки при
-разборе: CRLF и одинокий CR считаются концом строки.
+Errors are: no space after the hash marks of a heading, an unsafe or broken
+link (for example, `javascript:`), an unclosed code block, and an unclosed
+formula block. Warnings are: trailing whitespace (except exactly two spaces:
+that is a hard line break), an odd number of backticks, a mismatch in the
+number of columns in a table row, and an unpaired dollar. The backticks of a
+code span that crosses lines are not counted as odd: it is legitimate code, not
+a typo. Line numbers in the report are counted by the same rules by which the
+text is split into lines during parsing: CRLF and a lone CR count as a line
+ending.
 
-Про формулы линтер говорит отдельно и по делу. Непарный открывающий `$` даёт
-предупреждение, а если формула выглядит закрытой, но не распознана, — причину:
-перед закрывающим долларом стоит пробел или после него стоит цифра. Строка,
-где каждый такой доллар стоит перед цифрой, считается ценами и не попадает
-в отчёт. Незакрытый блок `$$` или `\[` — ошибка с номером строки открывателя.
+About formulas the linter speaks separately and to the point. An unpaired
+opening `$` gives a warning, and if a formula looks closed but was not
+recognized — the reason: a space before the closing dollar or a digit after
+it. A line in which every such dollar stands before a digit is taken to be
+prices and does not get into the report. An unclosed `$$` or `\[` block is an
+error with the line number of the opener.
 
-Флаг `--fix` печатает исправленную разметку вместо рендера, а вместе
-с `--write` записывает её обратно в файлы и сообщает, что именно изменилось.
-Правится немногое: пробел после решёток заголовка, недостающая кавычка при
-нечёте, хвостовые пробелы (ровно два остаются как жёсткий перенос), закрыватель
-незакрытого забора с тем же префиксом и длиной, закрывающая строка для
-незакрытого блока формулы. Содержимое заборов, блоков и формул не трогается,
-как и код-спаны, пересекающие строки: их кавычки — законный код, а не нечёт.
-Концовки строк сохраняются: правки вносятся в содержимое строки, поэтому CRLF
-остаётся CRLF.
+The `--fix` flag prints the corrected markup instead of the render, and
+together with `--write` writes it back to the files and reports what exactly
+changed. Little is fixed: the space after the hash marks of a heading, the
+missing backtick when the count is odd, trailing whitespace (exactly two stay
+as a hard line break), the closer of an unclosed fence with the same prefix and
+length, and the closing line for an unclosed formula block. The content of
+fences, blocks, and formulas is not touched, nor are code spans that cross
+lines: their backticks are legitimate code, not an odd count. Line endings are
+preserved: the edits are made inside the line content, so CRLF stays CRLF.
 
-## Справочник флагов
+## Flag reference
 
-| Флаг | Что делает |
+| Flag | What it does |
 |---|---|
-| `--width N` | ширина терминала; по умолчанию `$COLUMNS` или 80 |
-| `--no-wrap` | не переносить строки; жёсткие `<br>` работают |
-| `--color РЕЖИМ` | `auto`, `always`, `never`, `text`, `truecolor`, `256`, `16` |
-| `--math РЕЖИМ` | `render` (по умолчанию) рисует формулы, `source` печатает LaTeX как есть |
-| `--ascii-indices` | степени и индексы всегда записью `x^2`, `y_1` |
-| `--osc8` | гиперссылки OSC 8 вместо подсказки адреса; в `--color=text` не действует |
-| `--mc` | вывод для встроенного просмотрщика mc: как `--color=text`, ширина не больше терминала |
-| `--html` | выдать HTML парсера вместо ANSI; режим отладки |
-| `--lint` | отчёт о проблемах разметки; код выхода 1 при ошибках |
-| `--fix` | исправленная разметка в стандартный вывод |
-| `--write` | вместе с `--fix`: записать исправления в файлы |
-| `--tui [ФАЙЛ]` | редактор с живым превью |
-| `-h`, `--help` | краткая справка |
-| `-V`, `--version` | версия |
+| `--width N` | terminal width; `$COLUMNS` or 80 by default |
+| `--no-wrap` | do not wrap lines; hard `<br>` breaks work |
+| `--color MODE` | `auto`, `always`, `never`, `text`, `truecolor`, `256`, `16` |
+| `--math MODE` | `render` (default) draws formulas, `source` prints LaTeX as is |
+| `--ascii-indices` | superscripts and subscripts always as `x^2`, `y_1` |
+| `--osc8` | OSC 8 hyperlinks instead of the address hint; has no effect with `--color=text` |
+| `--mc` | output for the built-in mc viewer: same as `--color=text`, width no greater than the terminal |
+| `--html` | the parser's HTML instead of ANSI; a debug mode |
+| `--lint` | report on markup problems; exit code 1 on errors |
+| `--fix` | corrected markup to standard output |
+| `--write` | together with `--fix`: write the fixes to the files |
+| `--tui [FILE]` | editor with live preview |
+| `-h`, `--help` | brief help |
+| `-V`, `--version` | version |
 
-Флаги можно писать и через знак равенства: `--color=256`, `--width=100`,
-`--math=source`. Неизвестный флаг — ошибка использования, в том числе
-однотиретный: файл, имя которого начинается с дефиса, задаётся как `./-файл`.
-Прочерк вместо имени файла означает стандартный ввод. `--write` без `--fix`,
-`--fix` вместе с `--lint` и `--tui` вместе с `--fix`, `--write`, `--lint`
-или `--html` — несовместимые сочетания, о них сообщается сразу.
+Flags can also be written with an equals sign: `--color=256`, `--width=100`,
+`--math=source`. An unknown flag is a usage error, single-dash ones included: a
+file whose name starts with a dash is given as `./-file`. A dash instead of a
+file name means standard input. `--write` without `--fix`, `--fix` together
+with `--lint`, and `--tui` together with `--fix`, `--write`, `--lint`, or
+`--html` are incompatible combinations, and they are reported at once.
 
-## Окружение
+## Environment
 
-| Переменная | Значение |
+| Variable | Meaning |
 |---|---|
-| `NO_COLOR` | непустое значение отключает цвет в режиме `auto` |
-| `CLICOLOR_FORCE` | непустое значение и не `0` включает цвет даже в конвейере |
-| `COLORTERM` | `truecolor` или `24bit` выбирают 24-битный цвет |
-| `TERM` | `dumb` отключает цвет, `256color` выбирает 256 цветов |
-| `COLUMNS` | ширина терминала по умолчанию, если не задан `--width` |
-| `MC_EXT_FILENAME` | по этой переменной md2ansi узнаёт, что его запустил просмотрщик mc |
+| `NO_COLOR` | a non-empty value disables color in `auto` mode |
+| `CLICOLOR_FORCE` | a non-empty value other than `0` enables color even in a pipeline |
+| `COLORTERM` | `truecolor` or `24bit` selects 24-bit color |
+| `TERM` | `dumb` disables color, `256color` selects 256 colors |
+| `COLUMNS` | default terminal width when `--width` is not given |
+| `MC_EXT_FILENAME` | by this variable md2ansi learns that it was started by the mc viewer |
 
-## Коды выхода
+## Exit codes
 
-Ноль означает успех, а для `--lint` — что ошибок не найдено (предупреждения
-код не меняют). Единица — ошибка ввода-вывода, ошибка в использовании
-флагов или находки уровня ошибки в отчёте линтера.
+Zero means success, and for `--lint` — that no errors were found (warnings do
+not change the code). One means an I/O error, a usage error, or error-level
+findings in the linter report.
 
-## Как это сделано
+## How it works
 
-Разбор разметки — верный порт парсера веб-редактора mdreader: два прохода
-(сначала собираются определения ссылок, затем строится вывод), построчная
-работа с блоками, стек разделителей для выделений, фланкинг по категориям
-Unicode. Отрисовка формул живёт отдельным модулем: его вход — текст формулы,
-выход — строки терминала, парсер о рисунке ничего не знает.
+The markup is parsed by a faithful port of the parser of the mdreader web
+editor: two passes (link definitions are collected first, then the output is
+built), line-by-line block processing, a delimiter stack for emphasis, and
+flanking by Unicode categories. The rendering of formulas lives in a separate
+module: its input is the formula text, its output is terminal lines, and the
+parser knows nothing about the picture.
 
-Внешних зависимостей нет вовсе, и это не самоцель: собранный бинарник
-переносится одной копией и не требует ни интерпретатора, ни библиотек сверх
-системных — его можно закинуть на сервер по `scp` и сразу запускать там.
-Статическая сборка для этого описана в [install.md](install.md).
+There are no external dependencies at all, and that is not an end in itself:
+the built binary is carried over with a single copy and needs neither an
+interpreter nor any libraries beyond the system ones — you can drop it onto a
+server with `scp` and run it there right away. The static build for this is
+described in [install.md](install.md).
 
-### Порт и список верности
+### The port and the fidelity checklist
 
-Порт повторяет JS-референс по архитектуре, а не только по результату: тот же
-порядок распознавания блоков, те же ленивые продолжения абзацев, тот же стек
-акцентов на фикс-точке, то же правило кратности трём на исходных длинах серий,
-те же потолки глубины. Арбитр соответствия — официальный набор примеров
-CommonMark 0.31.2: из 652 случаев 573 сравниваются байт в байт, и все они
-проходят. Остальные исключены по той же политике, что и в референсе: в них
-есть сырой HTML, а он здесь экранируется и показывается текстом — других
-отклонений от спецификации нет. Всё, что добавлено сверх референса,
-сводится к формулам: отдельная ветка в инлайн-разборе и блочная, по образцу
-забора кода.
+The port repeats the JS reference in architecture, not only in results: the
+same order of block recognition, the same lazy paragraph continuations, the
+same emphasis stack at the fix-point, the same multiples-of-three rule on the
+source lengths of runs, the same depth ceilings. The arbiter of conformance is
+the official CommonMark 0.31.2 example suite: of 652 cases, 573 are compared
+byte for byte, and all of them pass. The rest are excluded by the same policy
+as in the reference: they contain raw HTML, which here is escaped and shown as
+text — there are no other deviations from the specification. Everything added
+on top of the reference comes down to formulas: a separate branch in inline
+parsing and a block branch modeled on the code fence.
 
-## Тесты
+## Tests
 
-`cargo test` проверяет парсер на официальном наборе примеров, рендер — на
-золотых ANSI-снапшотах в пяти профилях цвета, формулы — на корпусе из
-справочников LaTeX: 392 команды и 117 примеров должны быть дословными
-в режиме исходника и не оставлять следов LaTeX в нарисованном виде. Отдельно
-проверяется, что все 652 примера спецификации разбираются и рисуются без
-паник, а нарисованные формулы укладываются в ширину.
+`cargo test` checks the parser against the official example suite, the render
+against golden ANSI snapshots in five color profiles, and the formulas against
+a corpus from LaTeX reference books: 392 commands and 117 examples must come
+out verbatim in source mode and leave no traces of LaTeX in the drawn form.
+Separately, it is checked that all 652 examples of the specification are parsed
+and drawn without panics, and that the drawn formulas fit the width.
 
-Сквозные проверки живут в `dev/`: редактор и интеграция с mc прогоняются
-в настоящем псевдотерминале, а экран сверяется по строкам, а не по подстрокам
-потока. Неустановленную свежую сборку можно проверить так:
+End-to-end checks live in `dev/`: the editor and the mc integration are run in
+a real pseudo-terminal, and the screen is compared line by line, not by
+substrings of the stream. A fresh build that is not installed can be checked
+like this:
 
 ```sh
 MD2ANSI_BIN=target/release/md2ansi python3 -I dev/tui-e2e.py
 MD2ANSI_BIN=target/release/md2ansi python3 -I dev/non-tty-e2e.py
 ```
 
-Производительность проверяется бенчмарком, который сам следит за бюджетом:
+Performance is checked by a benchmark that keeps an eye on its own budget:
 
 ```sh
 cargo test --release --test bench_big -- --ignored --nocapture --test-threads=1
 ```
 
-## Лицензия
+## License
 
-MIT. Родственный проект — веб-редактор [mdreader](https://github.com/bkisonka/mdreader):
-парсер здесь его верный порт, и арбитр у них общий — официальный набор
-примеров CommonMark.
+MIT. The related project is the [mdreader](https://github.com/bkisonka/mdreader)
+web editor: the parser here is its faithful port, and they share the arbiter —
+the official CommonMark example suite.
