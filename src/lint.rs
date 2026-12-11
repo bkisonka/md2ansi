@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::blocks::{is_table_sep, split_cells, Mask};
+use crate::blocks::{is_table_sep, split_cells, Mask, Unpaired};
 use crate::util::{is_js_ws, js_trim, normalize_eol, safe_href};
 
 #[derive(Debug, Clone)]
@@ -69,23 +69,24 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
         .iter()
         .map(|&(open, _)| open + 1)
         .collect();
-    // строка → все ли непарные `$` на ней стоят перед цифрой
-    let mut dollars: HashMap<usize, bool> = HashMap::new();
-    for &(line, price) in &mask.unclosed_dollar {
-        dollars
-            .entry(line + 1)
-            .and_modify(|all_prices| *all_prices &= price)
-            .or_insert(price);
+    let (math_ticks, math_open_end) = inline_math_lines(mask);
+    // строка → почему не закрылись `$`, не похожие на цену
+    let mut dollars: HashMap<usize, Vec<Unpaired>> = HashMap::new();
+    for &(line, reason, price) in &mask.unclosed_dollar {
+        if !price {
+            dollars.entry(line + 1).or_default().push(reason);
+        }
     }
 
     for (idx, l) in lines.iter().enumerate() {
         let ln = idx + 1;
-        // непарный `$` перед цифрой без пары — скорее цена, чем оборванная формула
-        if dollars.get(&ln) == Some(&false) {
+        // непарный `$`: формула выглядит закрытой — сказать, почему она
+        // не распознана; иначе это и правда одинокий доллар
+        if let Some(reasons) = dollars.get(&ln) {
             issues.push(LintIssue {
                 line: ln,
                 warn: true,
-                msg: "Незакрытый разделитель формулы ($)".to_string(),
+                msg: dollar_msg(reasons).to_string(),
                 fixable: false,
             });
         }
@@ -100,9 +101,10 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
         if mask.fenced.get(idx) == Some(&true) || mask.math.get(idx) == Some(&true) {
             continue;
         }
-        // хвостовые пробелы: не пустые и не ровно два пробела
+        // хвостовые пробелы: не пустые и не ровно два пробела; строка,
+        // кончающаяся внутри инлайн-формулы, — не пробелы, а её содержимое
         let tw_len = l.len() - l.trim_end_matches([' ', '\t']).len();
-        if tw_len > 0 && &l[l.len() - tw_len..] != "  " {
+        if tw_len > 0 && &l[l.len() - tw_len..] != "  " && !math_open_end.contains(&idx) {
             issues.push(LintIssue {
                 line: ln,
                 warn: true,
@@ -111,9 +113,12 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
                 fixable: true,
             });
         }
-        // экранированные кавычки (\`) — literal по спеке, в нечётность не играют
+        // экранированные кавычки (\`) — literal по спеке, в нечётность не играют;
+        // кавычки внутри инлайн-формулы — её содержимое, тоже не считаются
         let stripped = strip_escape_pairs(l);
-        if stripped.matches('`').count() % 2 == 1 {
+        let plain = stripped.matches('`').count();
+        let in_math = math_ticks.get(&idx).map(|t| t.1).unwrap_or(0);
+        if plain < in_math || plain % 2 != in_math % 2 {
             issues.push(LintIssue {
                 line: ln,
                 warn: true,
@@ -189,9 +194,39 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
     issues
 }
 
+/// Сообщение о непарных `$` на строке. Если все они не закрылись по одной
+/// причине, она и называется: формула выглядит закрытой, и «незакрытый
+/// разделитель» для `$x $` или `$x$2` сбивает с толку.
+fn dollar_msg(reasons: &[Unpaired]) -> &'static str {
+    if reasons.iter().all(|&r| r == Unpaired::SpaceBefore) {
+        "Формула не распознана: перед закрывающим `$` стоит пробел"
+    } else if reasons.iter().all(|&r| r == Unpaired::DigitAfter) {
+        "Формула не распознана: после закрывающего `$` стоит цифра"
+    } else {
+        "Незакрытый разделитель формулы ($)"
+    }
+}
+
+/// Что инлайн-формулы заняли на строках документа: строка → кавычки внутри
+/// формул (все и без пар `\X`) и строки, кончающиеся внутри формулы.
+fn inline_math_lines(mask: &Mask) -> (HashMap<usize, (usize, usize)>, HashSet<usize>) {
+    let mut ticks: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut open_end = HashSet::new();
+    for m in &mask.inline_math {
+        ticks
+            .entry(m.line)
+            .and_modify(|t| *t = (t.0 + m.ticks, t.1 + m.ticks_plain))
+            .or_insert((m.ticks, m.ticks_plain));
+        if m.open_end {
+            open_end.insert(m.line);
+        }
+    }
+    (ticks, open_end)
+}
+
 /// Удаление пар «\ любой символ» (JS \\.) — байтово достаточно:
 /// после пары остаются только символы, среди которых считаем кавычки.
-fn strip_escape_pairs(l: &str) -> String {
+pub(crate) fn strip_escape_pairs(l: &str) -> String {
     let b = l.as_bytes();
     let mut out = String::with_capacity(l.len());
     let mut i = 0;
@@ -442,6 +477,41 @@ mod tests {
             "экранированный доллар"
         );
     }
+
+    #[test]
+    fn closed_looking_formulas_say_why() {
+        // формула выглядит закрытой: «незакрытый разделитель» сбивает с толку
+        let is = issues("значение $x + y $ велико\n");
+        assert_eq!(
+            is[0].msg,
+            "Формула не распознана: перед закрывающим `$` стоит пробел"
+        );
+        let is = issues("пункты $a$1 и $b$2\n");
+        assert_eq!(
+            is[0].msg,
+            "Формула не распознана: после закрывающего `$` стоит цифра"
+        );
+        // одинокий доллар — по-прежнему «незакрытый»
+        let is = issues("переменная $x не задана\n");
+        assert_eq!(is[0].msg, "Незакрытый разделитель формулы ($)");
+        // на строке есть и одинокий, и «закрытый» — сообщение общее
+        let is = issues("$x $ и $y\n");
+        assert_eq!(is.len(), 1, "{is:?}");
+        assert_eq!(is[0].msg, "Незакрытый разделитель формулы ($)");
+    }
+
+    #[test]
+    fn inline_math_is_not_inspected() {
+        // кавычка внутри формулы — её содержимое, а не незакрытый код-спан
+        assert!(issues("Кавычка LaTeX $x`y$ в формуле.\n").is_empty());
+        assert!(issues("$f'(x)$ и $``q''$\n").is_empty());
+        // хвостовой пробел на строке, кончающейся внутри формулы, — часть
+        // формулы: мягкий перенос в рендере и так даёт один пробел
+        assert!(issues("Формула $a + \nb$ перенесена.\n").is_empty());
+        // вне формулы — по-прежнему находки
+        assert_eq!(issues("Формула $a$ здесь   \n").len(), 1);
+        assert_eq!(issues("Кавычка $x`y$ и `код.\n").len(), 1);
+    }
 }
 
 /* ===== Автофикс — верный порт _applyFixes (md-editor.js:1526–1571) ===== */
@@ -600,6 +670,17 @@ impl FixLines {
     fn line_start(&self, source_line: usize) -> Option<usize> {
         self.starts.get(source_line).copied().flatten()
     }
+
+    /// Строка автофикса, в которую попадает строка парсера: та, где она
+    /// начинается, а начавшаяся после одинокого CR — предыдущая.
+    fn fix_line(&self, source_line: usize) -> Option<usize> {
+        self.line_start(source_line).or_else(|| {
+            self.starts[..source_line.min(self.starts.len())]
+                .iter()
+                .rev()
+                .find_map(|s| *s)
+        })
+    }
 }
 
 /// Закрывающая строка незакрытого блока формулы: контейнерный префикс
@@ -653,6 +734,22 @@ pub fn fix(text: &str, mask: &Mask) -> String {
     let (eol, lines) = split_by_eol(text);
     let mut lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
     let fix_lines = FixLines::new(&lines, eol);
+    // инлайн-формулы — по строкам автофикса: кавычки внутри формулы не
+    // добираются, концы строк внутри формулы не чистятся
+    let (ticks, open_end) = inline_math_lines(mask);
+    let mut math_ticks: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (line, t) in ticks {
+        if let Some(k) = fix_lines.fix_line(line) {
+            math_ticks
+                .entry(k)
+                .and_modify(|sum| *sum = (sum.0 + t.0, sum.1 + t.1))
+                .or_insert(t);
+        }
+    }
+    let math_open_end: HashSet<usize> = open_end
+        .into_iter()
+        .filter_map(|line| fix_lines.fix_line(line))
+        .collect();
     let mut in_fence = false;
     // закрыватель повторяет префикс открывателя: отступ и маркеры цитат
     // определяют контейнер, тот же символ и длина закрывают именно его
@@ -684,13 +781,17 @@ pub fn fix(text: &str, mask: &Mask) -> String {
             l = insert_space_after_hashes(&l);
             changed = true;
         }
-        // в отличие от линтера — считаются ВСЕ кавычки строки (как в JS)
-        if l.matches('`').count() % 2 == 1 {
+        // в отличие от линтера — считаются ВСЕ кавычки строки (как в JS);
+        // кавычки инлайн-формулы — её содержимое: одна внутри `$x`y$` —
+        // не незакрытый код-спан, и добирать её не нужно
+        let all = l.matches('`').count();
+        let in_math = math_ticks.get(&idx).map(|t| t.0).unwrap_or(0);
+        if all < in_math || all % 2 != in_math % 2 {
             l.push('`');
             changed = true;
         }
         let trailing = l.len() - l.trim_end_matches([' ', '\t']).len();
-        if trailing > 0 {
+        if trailing > 0 && !math_open_end.contains(&idx) {
             let head = &l[..l.len() - trailing];
             let tail = &l[l.len() - trailing..];
             // два пробела в конце — жёсткий перенос по CommonMark: ровно два
@@ -847,6 +948,30 @@ mod fix_tests {
     #[test]
     fn lone_cr_is_preserved() {
         assert_eq!(fix("#нет\rтекст   \r"), "# нет\rтекст  \r");
+    }
+
+    #[test]
+    fn inline_math_is_verbatim() {
+        // кавычка внутри формулы не добирается, хвостовой пробел на стыке
+        // строк формулы не чистится
+        assert_eq!(
+            fix("Кавычка $x`y$ в формуле.\n"),
+            "Кавычка $x`y$ в формуле.\n"
+        );
+        assert_eq!(
+            fix("Формула $a + \nb$ перенесена.\n"),
+            "Формула $a + \nb$ перенесена.\n"
+        );
+        // остальная строка чинится
+        assert_eq!(fix("#нет $x`y$\n"), "# нет $x`y$\n");
+        assert_eq!(fix("$a$ здесь   \n"), "$a$ здесь  \n");
+        // те же концовки строк, что и в остальном автофиксе
+        assert_eq!(
+            fix("Кавычка $x`y$ в формуле.\r\n"),
+            "Кавычка $x`y$ в формуле.\r\n"
+        );
+        assert_eq!(fix("a\rb $x`y$\r"), "a\rb $x`y$\r");
+        assert_eq!(fix("$a + \rb$\r"), "$a + \rb$\r");
     }
 
     #[test]

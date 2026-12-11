@@ -9,6 +9,7 @@
 """
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -23,9 +24,9 @@ BIN = os.path.abspath(os.environ.get("MD2ANSI_BIN") or os.path.expanduser("~/.lo
 results = {}
 
 
-def check(name, ok):
+def check(name, ok, detail=""):
     results[name] = ok
-    print(("PASS " if ok else "FAIL ") + name)
+    print(("PASS " if ok else "FAIL ") + name + ("  " + detail if not ok and detail else ""))
 
 
 def run(args, stdin_mode="inherit", cwd=None):
@@ -136,6 +137,30 @@ def main():
     # 4) --tui несуществующий файл при не-tty: всё равно понятный выход
     code, _, _ = run(["--tui", os.path.join(tmp, "нет.md")])
     check("--tui несуществующий + не-tty: exit 1", code == 1)
+
+    # 5) формулы: закрывающий `$` — первая же серия после открывающего.
+    #    Формула, не закрывшаяся на своём долларе, не проглатывает цены,
+    #    соседний текст и следующую формулу; линтер объясняет, почему формула
+    #    «с пробелом» не распознана; --fix не заглядывает внутрь формулы
+    doc = os.path.join(tmp, "math.md")
+    source = (
+        "Цена $5 и $10, а формула $x + y$ здесь.\n"
+        "\n"
+        "Формула $z $ не закрылась по правилам.\n"
+        "\n"
+        "Кавычка $a`b$ в формуле.\n"
+    )
+    open(doc, "w").write(source)
+    code, out, _ = run(["--color=always", "--no-wrap", doc])
+    # стилизованный отрезок — текст от открывающей SGR до следующей
+    styled = re.findall(r"\x1b\[[0-9;]*m([^\x1b]*)", out)
+    check("формула: цветом выделена только формула, не цены и текст вокруг",
+          code == 0 and "$x + y$" in styled and all("и $10" not in part for part in styled))
+    code, out, _ = run(["--lint", doc])
+    check("линтер: формула с пробелом перед закрывающим `$` — сказано почему",
+          code == 0 and out == "строка 3: [warn] Формула не распознана: перед закрывающим `$` стоит пробел\n")
+    code, out, _ = run(["--fix", doc])
+    check("--fix: кавычка внутри формулы не добирается", code == 0 and out == source)
 
     shutil.rmtree(tmp, ignore_errors=True)
     ok = all(results.values())
