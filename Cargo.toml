@@ -5,7 +5,12 @@ edition = "2021"
 rust-version = "1.70"
 license = "MIT"
 description = "Markdown -> ANSI для терминала: верный порт парсера md-reader (CommonMark 0.31.2 + GFM-таблицы/зачёркивание) + формулы"
-publish = false
+repository = "https://github.com/bkisonka/md2ansi"
+documentation = "https://docs.rs/md2ansi"
+readme = "README.md"
+keywords = ["markdown", "ansi", "terminal", "commonmark", "tui"]
+categories = ["command-line-utilities", "text-processing"]
+authors = ["Vitaliy Bondar"]
 
 # Ethos md-reader: без сторонних зависимостей — только std.
 [dependencies]

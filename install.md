@@ -1,13 +1,13 @@
 # Установка md2ansi
 
 md2ansi — один исполняемый файл. Внешних зависимостей нет: ни библиотек,
-ни интерпретатора, ни шрифтов. Для сборки нужны только компилятор Rust
-и системный линкер, а сама сборка не ходит в сеть: в проекте нет ни одного
-стороннего крейта.
+ни интерпретатора, ни шрифтов. Нужны только компилятор Rust и системный
+линкер, а помимо самого пакета cargo ничего не скачивает: в проекте нет
+ни одного стороннего крейта.
 
-Готовых пакетов в диспетчерах нет, поэтому на всех системах путь один:
-поставить инструментарий, собрать из исходников, положить бинарник в каталог
-из `PATH`. Инструментарий зависит от системы, сборка — нет.
+Есть два пути — из crates.io одной командой или из исходников; оба дают
+один и тот же бинарник. Перед любым из них нужен инструментарий, и он
+зависит от системы:
 
 | Система | Инструментарий |
 |:--|:--|
@@ -22,7 +22,26 @@ md2ansi — один исполняемый файл. Внешних завис�
 Везде нужен Rust 1.70 или новее — после установки инструментария
 проверьте `rustc --version`.
 
-## macOS
+## Из crates.io
+
+Самый короткий путь: cargo скачает пакет из реестра, соберёт его и положит
+бинарник в `~/.cargo/bin`.
+
+```sh
+cargo install md2ansi
+md2ansi --version
+```
+
+Когда выйдет новая версия, та же команда поставит её поверх старой; поставить
+заново ту же версию можно с `--force`. Удаление:
+
+```sh
+cargo uninstall md2ansi
+```
+
+## Инструментарий по системам
+
+### macOS
 
 ```sh
 xcode-select --install    # линкер и git
@@ -32,7 +51,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh    # Rust
 Вторая команда ставит rustup; новые открытые оболочки уже видят `cargo`.
 Rust можно поставить и через Homebrew — `brew install rust`.
 
-## Linux
+### Linux
 
 Компилятор C для линковки и `curl`:
 
@@ -54,7 +73,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 Свежий `rustc` из дистрибутива — Arch, Fedora, Alpine — тоже годится.
 
-## FreeBSD, OpenBSD, NetBSD, DragonFly BSD
+### FreeBSD, OpenBSD, NetBSD, DragonFly BSD
 
 Rust берите из пакетов системы; команды — от имени root:
 
@@ -67,7 +86,7 @@ pkg_add rust git        # OpenBSD, NetBSD
 `gcc` тем же пакетным менеджером. Если пакет Rust оказался старше 1.70,
 во FreeBSD и NetBSD есть rustup — команда та же, что для Linux.
 
-## Windows
+### Windows
 
 Нативной сборки нет: редактору `--tui` и интеграции с Midnight Commander
 нужен unix-терминал — `stty`, `/dev/tty`, `poll()`. Ставьте в WSL, подсистему
@@ -79,9 +98,9 @@ wsl --install -d Ubuntu
 
 Команда выполняется в PowerShell от имени администратора. После перезагрузки
 откройте приложение Ubuntu и продолжайте с раздела «Linux». Запускать md2ansi
-нужно внутри сессии WSL — например, в Windows Terminal.
+и `cargo install` нужно внутри сессии WSL — например, в Windows Terminal.
 
-## Сборка
+## Из исходников
 
 Исходники — через `git` или архивом:
 
@@ -137,6 +156,14 @@ scp target/x86_64-unknown-linux-musl/release/md2ansi сервер:/usr/local/bin
 `x86_64` собирается на `x86_64`, для `aarch64` цель — `aarch64-unknown-linux-musl`
 и машина сборки — `aarch64`. В Alpine обычная сборка уже статическая.
 
+То же самое из crates.io, без клонирования, — параметром `--root`:
+
+```sh
+cargo install md2ansi --target x86_64-unknown-linux-musl --root /tmp/md2ansi
+```
+
+Бинарник окажется в `/tmp/md2ansi/bin/md2ansi`.
+
 ## Midnight Commander
 
 Для просмотра по F3 и правки по F4 нужен сам Midnight Commander:
@@ -152,13 +179,17 @@ pkg_add mc            # OpenBSD, NetBSD, от root
 ```
 
 Секция в `mc.ext.ini` описана в README, в разделе «Midnight Commander».
+Путь к бинарнику в ней — тот, что получился при установке:
+`~/.cargo/bin/md2ansi` из crates.io или `~/.local/bin/md2ansi` из исходников.
 
 ## Обновление и удаление
 
 md2ansi — один файл, конфигурации у него нет.
 
-```sh
-git pull && cargo build --release
-install -m 755 target/release/md2ansi ~/.local/bin/md2ansi    # обновление
-rm ~/.local/bin/md2ansi                                       # удаление
-```
+| Откуда поставлен | Обновление | Удаление |
+|:--|:--|:--|
+| из crates.io | `cargo install md2ansi` | `cargo uninstall md2ansi` |
+| из исходников | `git pull && cargo build --release`, затем `install` | `rm ~/.local/bin/md2ansi` |
+
+`cargo install` при уже установленной той же версии откажется — для
+переустановки добавьте `--force`.
