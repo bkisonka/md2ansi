@@ -225,6 +225,17 @@ def mc_is_shown(screen):
     return "Left" in screen[0] and "Right" in screen[0]
 
 
+def enter_mc_env():
+    """Окружение живого mc в дочернем процессе. Чистый HOME задаёт все его
+    пользовательские пути — но только пока XDG_CONFIG_HOME и MC_PROFILE_ROOT не
+    указывают в другое место: тогда mc ищет mc.ext.ini не в $HOME/.config и
+    молча берёт системный файл. Обе сбрасываем."""
+    os.environ["TERM"] = "xterm-256color"
+    os.environ["HOME"] = HOME
+    for var in ("XDG_CONFIG_HOME", "MC_PROFILE_ROOT"):
+        os.environ.pop(var, None)
+
+
 def viewer_screen(view_cmd, rows, cols, open_cmd=None):
     """mc в pty до demo.md и дальше. Без open_cmd — F3 (встроенный просмотрщик);
     с open_cmd — Enter (команда Open=: внешний пейджер), затем q — назад в mc.
@@ -233,8 +244,7 @@ def viewer_screen(view_cmd, rows, cols, open_cmd=None):
     setup(view_cmd, open_cmd)
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ["TERM"] = "xterm-256color"
-        os.environ["HOME"] = HOME
+        enter_mc_env()
         os.chdir(TESTDIR)
         os.execv(MC, [MC])
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -313,8 +323,7 @@ def editor_screen(rows, cols):
     setup(edit_cmd=BIN + " --tui %f", doc=WRAP_DOC)
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ["TERM"] = "xterm-256color"
-        os.environ["HOME"] = HOME
+        enter_mc_env()
         os.chdir(TESTDIR)
         os.execv(MC, [MC])
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
