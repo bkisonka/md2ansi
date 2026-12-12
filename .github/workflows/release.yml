@@ -1,0 +1,59 @@
+# Релизные сборки для Linux: статические бинарники musl, aarch64 и x86_64.
+# Запускается по тегу v* и вручную. На каждой архитектуре сначала гоняются
+# тесты и сквозные сценарии из dev/ — на нативной для неё машине, причём
+# сценарии получают именно релизный бинарник, а не отладочную сборку.
+# Готовые файлы остаются в артефактах запуска; релиз собирается из них вручную.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Инструментарий
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools mc less
+
+      - name: Тесты
+        run: |
+          rustup target add "$TARGET"
+          cargo test --locked
+
+      - name: Сборка и сквозные сценарии на релизном бинарнике
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          mkdir dist
+          mv "target/$TARGET/release/md2ansi" "dist/md2ansi-$TARGET"
+          export MD2ANSI_BIN="$PWD/dist/md2ansi-$TARGET"
+          python3 -I dev/tui-e2e.py
+          python3 -I dev/mc-e2e.py
+          python3 -I dev/non-tty-e2e.py
+
+      - name: Контрольная сумма
+        run: sha256sum "dist/md2ansi-$TARGET"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: md2ansi-${{ matrix.arch }}-unknown-linux-musl
+          path: dist/md2ansi-${{ matrix.arch }}-unknown-linux-musl
+          if-no-files-found: error
