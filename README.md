@@ -318,7 +318,8 @@ parsed: hash marks, asterisks, links, and entities stay as written.
 
 Dangling delimiters are caught by the linter, and in the editor the problem
 counter shows them as you type. All the formula rules are collected on a single
-sheet — [formulas.md](formulas.md) (in Russian): you can look at it with
+sheet — [formulas.md](formulas.md) (there is also a
+[Russian version](formulas.ru.md)): you can look at it with
 `md2ansi formulas.md`, open it with F3 in mc, or edit it in the editor. The
 last section of the file is broken on purpose, so that `--lint` and `--fix`
 have something to check.

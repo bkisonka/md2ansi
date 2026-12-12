@@ -1,29 +1,29 @@
-# Формулы в md2ansi — документ для проверки
+# Formulas in md2ansi — a test sheet
 
-md2ansi **рисует** формулы знаками Unicode: у дроби числитель над чертой, у корня черта сверху, степени и индексы — надстрочными и подстрочными знаками. Этот файл собран, чтобы проверить это глазами: `md2ansi formulas.md | less -R`, F3 в mc, `md2ansi --tui formulas.md`, `md2ansi --lint formulas.md`. Исходник LaTeX вместо рисунка — с флагом `--math=source`; шрифт без надстрочных знаков — `--ascii-indices`. Последний раздел файла сломан намеренно — для `--lint` и `--fix`.
+md2ansi **draws** formulas with Unicode characters: in a fraction the numerator stands above the bar, a root gets an overline, superscripts and subscripts become superscript and subscript characters. This file was put together to check that by eye: `md2ansi formulas.md | less -R`, F3 in mc, `md2ansi --tui formulas.md`, `md2ansi --lint formulas.md`. The LaTeX source instead of the picture is the `--math=source` flag; a font without superscript characters is `--ascii-indices`. The last section of the file is broken on purpose — for `--lint` and `--fix`.
 
-## Выключные формулы
+## Display formulas
 
-Корни квадратного уравнения:
+The roots of a quadratic equation:
 
 $$
 x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 $$
 
-Формула в двойных долларах внутри абзаца с текстом рисуется в строке, как инлайн-формула: $$e^{i\pi} + 1 = 0$$ — абзац она не разрывает. Пробелы внутри пары разрешены.
+A formula in double dollars inside a paragraph with text is drawn in the line, like an inline formula: $$e^{i\pi} + 1 = 0$$ — it does not break the paragraph. Spaces inside the pair are allowed.
 
-А пара, оставшаяся в абзаце одной, — выключная: встаёт отдельной строкой по центру.
+But a pair that stands alone in a paragraph is a display one: it takes a line of its own, centered.
 
 $$ e^{i\pi} + 1 = 0 $$
 
-Пара на нескольких строках исходника — всегда выключная, и абзац рвётся вокруг неё: текст до и после становится отдельными абзацами. Так пишут почти все модели:
+A pair that spans several lines of the source is always a display one, and the paragraph is broken around it: the text before and after becomes separate paragraphs. This is how almost all models write:
 
-Текст до пары.
+Text before the pair.
 $$\frac{a + b}{c}
 $$
-Текст после пары.
+Text after the pair.
 
-Блок в несколько строк, с матрицей и пустой строкой внутри:
+A block of several lines, with a matrix and a blank line inside:
 
 $$
 A = \begin{pmatrix} a_{11} & a_{12} \\ a_{21} & a_{22} \end{pmatrix},
@@ -33,7 +33,7 @@ A = \begin{pmatrix} a_{11} & a_{12} \\ a_{21} & a_{22} \end{pmatrix},
 \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}
 $$
 
-Корень с показателем, вложенная дробь и бином:
+A root with a degree, a nested fraction, and a binomial:
 
 $$
 \sqrt[3]{x^2 + 1} + \frac{1}{1 + \frac{1}{x}}
@@ -41,7 +41,7 @@ $$
 \binom{n}{k} = \frac{n!}{k!(n-k)!}
 $$
 
-Кусочная функция и система уравнений:
+A piecewise function and a system of equations:
 
 $$
 |x| = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}
@@ -49,7 +49,7 @@ $$
 \begin{cases} a_1 x + b_1 y = c_1 \\ a_2 x + b_2 y = c_2 \end{cases}
 $$
 
-Выравнивание по знаку равенства:
+Aligned on the equals sign:
 
 $$
 \begin{aligned}
@@ -58,65 +58,65 @@ $$
 \end{aligned}
 $$
 
-Забор с языком `math` — тот же блок формулы, без подсветки:
+A fence with the language `math` is the same formula block, without highlighting:
 
 ```math
 x' = f(x'') + 42
 ```
 
-## Инлайн-формулы
+## Inline formulas
 
-Квадратное уравнение $ax^2 + bx + c = 0$ имеет корни $x_{1,2} = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$, а гипотенуза считается через $a^2 + b^2 = c^2$. Инлайн-формула — строка абзаца: переносится по своим пробелам, как обычный текст.
+The quadratic equation $ax^2 + bx + c = 0$ has the roots $x_{1,2} = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}$, and the hypotenuse is found from $a^2 + b^2 = c^2$. An inline formula is part of the paragraph line: it wraps at its own spaces, like ordinary text.
 
-Формула, записанная в две строки исходника: $a +
-b$ — рисуется одной формулой.
+A formula written on two lines of the source: $a +
+b$ — is drawn as one formula.
 
-Буквы, индексы и степени: $\lambda\,\mu\,\pi\,\varphi\,\omega$, $x_i^2 + y_j^2$, $e^{x_i}$, $x^{10}_{20}$, $\sum_{k=0}^{n} \binom{n}{k} = 2^n$.
+Letters, subscripts, and superscripts: $\lambda\,\mu\,\pi\,\varphi\,\omega$, $x_i^2 + y_j^2$, $e^{x_i}$, $x^{10}_{20}$, $\sum_{k=0}^{n} \binom{n}{k} = 2^n$.
 
-Корни и дроби в строке: $\sqrt{2}$, $\sqrt{2 + \sqrt{3}}$, $\frac{p}{q}$, $\frac{1}{2a}$ — знаменатель-произведение берётся в скобки.
+Roots and fractions in the line: $\sqrt{2}$, $\sqrt{2 + \sqrt{3}}$, $\frac{p}{q}$, $\frac{1}{2a}$ — a denominator that is a product goes in parentheses.
 
-Интервалы — по правилам TeX, а не по пробелам исходника: $a+b$ и $a  +  b$ выглядят одинаково. Вокруг $+$ и $=$ по пробелу, после запятой — пробел, унарный минус прилипает: $-x$ против $a - b$.
+Spacing follows the rules of TeX, not the spaces in the source: $a+b$ and $a  +  b$ look the same. One space around $+$ and $=$, a space after the comma, the unary minus clings: $-x$ against $a - b$.
 
-Прямой текст внутри формулы: $\text{если } A > 0 \text{, то } B$ — текст выходит как написан, с пробелами вокруг.
+Plain text inside a formula: $\text{if } A > 0 \text{, then } B$ — the text comes out as written, with the spaces around it.
 
-Чего знаками не передать, остаётся как написано: неизвестная команда $\textcolor{red}{x}$ выходит исходником.
+What cannot be expressed with characters stays as written: the unknown command $\textcolor{red}{x}$ comes out as its source.
 
-Команда интервала перед закрывающим долларом тоже формула: пустая формула $\ $ и формула $a\ $ — обе распознаны.
+A spacing command before the closing dollar makes a formula too: the empty formula $\ $ and the formula $a\ $ are both recognized.
 
-## Степени и индексы
+## Superscripts and subscripts
 
-У всего индекса есть знак Unicode — он выходит знаками: $b_1$, $y_i$, $X_2$, $a_{11}$, $x^{n+1}$. Хоть одного знака нет — индекс целиком записью `^` и `_`: $w^{q}$, $x^{2q}$, $X_{AB}$. Вложенный индекс знаком не передать: $e^{x^2}$ выходит `e^(x²)`, а не `eˣ²`.
+Every character of the index has a Unicode replacement — it comes out as characters: $b_1$, $y_i$, $X_2$, $a_{11}$, $x^{n+1}$. One character without a replacement — and the whole index goes into the `^` and `_` notation: $w^{q}$, $x^{2q}$, $X_{AB}$. A nested index cannot be expressed with characters: $e^{x^2}$ comes out as `e^(x²)`, not as `eˣ²`.
 
-Выключная формула ставит такую степень над базой, индекс — под ней:
+A display formula puts such a superscript above the base and the subscript below it:
 
 $$
 w^{q} + x_{i}^{2}
 $$
 
-Шрифт без надстрочных знаков — флаг `--ascii-indices`: всегда `x^2` и `y_1`, картинка при этом остаётся картинкой.
+A font without superscript characters — the `--ascii-indices` flag: always `x^2` and `y_1`, and the picture stays a picture.
 
-## Запись LaTeX
+## LaTeX notation
 
-Формулы в скобках с обратным слешем — та же роль, что у долларов: `\(...\)` — инлайн, `\[…\]` — выключная. Так пишут в экспортах из чатов и в документации LaTeX. Площадь круга \(\pi r^2\), и блок:
+Formulas in brackets with a backslash play the same role as dollars: `\(...\)` is inline, `\[…\]` is display. This is how chat exports and LaTeX documentation write. The area of a circle \(\pi r^2\), and a block:
 
 \[
 \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
 \]
 
-В абзаце с текстом пара `\[…\]` рисуется в строке, как доллары: \[ E = mc^2 \] и $$ x^2 $$ — пробелы внутри разрешены. На своей строке и на нескольких строках — блоком, как и в долларах; формула может начинаться на строке открывателя:
+In a paragraph with text the `\[…\]` pair is drawn in the line, like dollars: \[ E = mc^2 \] and $$ x^2 $$ — spaces inside are allowed. On its own line and on several lines it becomes a block, as with dollars; the formula may start on the opener's line:
 
 \[\frac{a + b}{c}
 \]
 
-Чем скобки отличаются от долларов — чтобы не задевать экранированные скобки в тексте:
+How the brackets differ from dollars — so as not to touch escaped brackets in the text:
 
-- после открывающей `\(` нет пробела: `\(...\)` — формула, `\( x\)` — текст; у `\[…\]` пробелы внутри разрешены;
-- содержимое непустое: `\(\)` — это скобки, `\[ \]` — тоже;
-- за закрывающей `\]` не стоит `(`: `\[x\](y)` и `\[ x \](y)` — литеральные скобки вокруг ссылки, а не формула и ссылка.
+- no space after the opening `\(`: `\(...\)` is a formula, `\( x\)` is text; with `\[…\]` spaces inside are allowed;
+- the content is not empty: `\(\)` is just brackets, and so is `\[ \]`;
+- there is no `(` after the closing `\]`: `\[x\](y)` and `\[ x \](y)` are literal brackets around a link, not a formula and a link.
 
-Так выглядит текст: \( x\) — с пробелом; \[x\](y) и \[ x \](y) — скобки ссылки. Незакрытая `\(` — просто экранированная скобка, линтер молчит; незакрытый блок `\[` — ошибка, и `--fix` дописывает `\]`.
+This is what text looks like: \( x\) — with a space; \[x\](y) and \[ x \](y) — link brackets. An unclosed `\(` is just an escaped bracket, the linter is silent; an unclosed `\[` block is an error, and `--fix` appends `\]`.
 
-Внутри долларов и скобок годится всё, в том числе окружение align с амперсандами и двойными обратными слешами:
+Anything goes inside dollars and brackets, including the align environment with ampersands and double backslashes:
 
 $$
 \begin{align}
@@ -125,74 +125,74 @@ a_2 &= b_2 + c_2
 \end{align}
 $$
 
-## Цены — не формулы
+## Prices are not formulas
 
-Кофе $3 и чай $5, доставка $7. Валюты: US$5 и CA$10. Английская фраза: I have $5 and $10 in my pocket. Всё это обычный текст: переносится по словам, линтер молчит.
+Coffee $3 and tea $5, delivery $7. Currencies: US$5 and CA$10. A whole phrase: I have $5 and $10 in my pocket. All of this is ordinary text: it wraps by words, and the linter is silent.
 
-Цена и формула в одной строке: за $5 решаем $x + y$ — формула здесь ровно одна. Длинное вступление перед ценой $5 решаем $a + b$ в конце строки: формула $a + b$ одна, а «ценой $5 решаем» переносится обычными словами.
+A price and a formula on one line: for $5 we solve $x + y$ — there is exactly one formula here. A long introduction before the price $5 we solve $a + b$ at the end of the line: the formula $a + b$ is one, and “for $5 we solve” wraps as ordinary words.
 
-## Формулы в разметке
+## Formulas in markup
 
-### Заголовок с формулой $\frac{p}{q}$
+### A heading with a formula $\frac{p}{q}$
 
-> Цитата с инлайн-формулой $\nabla \cdot \vec{E} = \frac{\rho}{\varepsilon_0}$.
+> A quote with an inline formula $\nabla \cdot \vec{E} = \frac{\rho}{\varepsilon_0}$.
 
-> А в цитате — блок формулы:
+> And a formula block in the quote:
 >
 > $$
 > \lim_{n \to \infty} \left(1 + \frac{1}{n}\right)^n = e
 > $$
 
-- пункт списка с формулой $\hbar \omega = E$
-- пункт с блоком формулы внутри:
+- a list item with a formula $\hbar \omega = E$
+- an item with a formula block inside:
 
   $$
   \vec{F} = m\vec{a}
   $$
 
-- последняя строка списка
+- the last line of the list
 
-1. Нумерованный пункт с $PV = nRT$
-2. И ещё один, без формулы
+1. A numbered item with $PV = nRT$
+2. And one more, without a formula
 
-| Величина      | Формула                   | Смысл            |
-|:--------------|:-------------------------:|-----------------:|
-| Площадь круга | $S = \pi r^2$             | через радиус     |
-| Объём шара    | $V = \frac{4}{3}\pi r^3$  | тоже через радиус|
-| Скорость      | $v = \frac{s}{t}$         | путь на время    |
+| Quantity    | Formula                  | Meaning                 |
+|:------------|:------------------------:|-----------------------:|
+| Circle area | $S = \pi r^2$            |      through the radius |
+| Ball volume | $V = \frac{4}{3}\pi r^3$ | also through the radius |
+| Speed       | $v = \frac{s}{t}$        |     distance over time   |
 
-[Ссылка с формулой в тексте: $x^2$](https://example.com "подсказка"). Жирная **формула $\Gamma(n) = (n-1)!$** и курсивная *формула $\Omega$*.
+[A link with a formula in its text: $x^2$](https://example.com "a hint"). Bold **formula $\Gamma(n) = (n-1)!$** and italic *formula $\Omega$*.
 
-## Что формулой не считается
+## What does not count as a formula
 
-Экранированный доллар: \$5 — это цена, а не формула. Код-спан: `$x$`. Забор кода:
+An escaped dollar: \$5 is a price, not a formula. A code span: `$x$`. A code fence:
 
 ```
-$не формула$ и $$тоже$$
+$not a formula$ and $$neither$$
 ```
 
-Серия из трёх долларов: $$$a$$$ — обычный текст. Доллар перед пробелом (`$ x$`) и доллар после пробела (`$x $`) формулу не образуют, как и цифра сразу после закрывающего (`$x$2`). LaTeX такие записи допускает; здесь они не формулы — иначе ценами оказались бы почти все доллары в тексте. Линтер объясняет, что не сошлось: `$x $` — «перед закрывающим `$` стоит пробел», `$x$2` — «после закрывающего `$` стоит цифра».
+A run of three dollars: $$$a$$$ is ordinary text. A dollar followed by a space (`$ x$`) and a dollar preceded by a space (`$x $`) do not make a formula, nor does a digit right after the closing one (`$x$2`). LaTeX allows all of these; here they are not formulas — otherwise almost every dollar in the text would turn out to be a price. The linter explains what did not add up: for `$x $` — a space before the closing `$`; for `$x$2` — a digit after the closing `$`.
 
-Обратная кавычка внутри формулы — её содержимое: производная $f`(x)$ записана так для проверки линтера, он молчит, и `--fix` ничего не дописывает. Формула, перенесённая на другую строку исходника, с пробелом в конце первой строки: $a + 
-b$ — линтер молчит и здесь.
+A backtick inside a formula is its content: the derivative $f`(x)$ is written this way to test the linter, the linter is silent, and `--fix` adds nothing. A formula carried over to another line of the source, with a space at the end of the first line: $a + 
+b$ — the linter is silent here too.
 
-## Длинные строки
+## Long lines
 
-Этот абзац записан одной длинной строкой исходника — так чаще всего и пишут Markdown. В терминале он переносится по словам; в редакторе `--tui` та же строка переносится по ширине панели правки, без горизонтальной прокрутки. В середине абзаца стоит формула $\frac{\partial^2 u}{\partial t^2} = c^2 \nabla^2 u$: как инлайн-формула она переносится по своим пробелам, как обычный текст.
+This paragraph is written as one long line of the source — that is how Markdown is usually written. In the terminal it wraps by words; in the `--tui` editor the same line wraps to the width of the editing pane, without horizontal scrolling. There is a formula in the middle of the paragraph, $\frac{\partial^2 u}{\partial t^2} = c^2 \nabla^2 u$: as an inline formula it wraps at its own spaces, like ordinary text.
 
-Длинный адрес без пробелов режется по клеткам, а не по словам: https://example.com/a/very/long/address/without/spaces/that/does/not/fit/in/one/line
+A long address without spaces is cut by cells, not by words: https://example.com/a/very/long/address/without/spaces/that/does/not/fit/in/one/line
 
-А вот длинная инлайн-формула: $f(x) = a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7 + a_8 x^8 + a_9 x^9$ — она переносится по пробелам у знаков, как текст, а не режется по клеткам.
+And here is a long inline formula: $f(x) = a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7 + a_8 x^8 + a_9 x^9$ — it wraps at the spaces around the signs, like text, and is not cut by cells.
 
-А выключная формула шире терминала выходит одной строкой; не влезла и она — исходником как написано, без переноса:
-
-$$
-\text{очень длинный текст формулы, который не помещается в терминал шириной восемьдесят колонок и выходит исходником}
-$$
-
-## Сломанные формулы — для линтера
-
-Оборванная формула $x + y — в `--lint` это warn.
+A display formula wider than the terminal comes out on a single line; if that does not fit either — as its source, as written, without wrapping:
 
 $$
-А это незакрытый блок: он тянется до конца документа. В `--lint` — error, а `--fix` дописывает закрывающую строку.
+\text{a very long formula text that does not fit into an eighty-column terminal and comes out as its source}
+$$
+
+## Broken formulas — for the linter
+
+A truncated formula $x + y — in `--lint` this is a warn.
+
+$$
+And this is an unclosed block: it extends to the end of the document. In `--lint` it is an error, and `--fix` appends the closing line.
