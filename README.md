@@ -14,6 +14,8 @@ sequences; if it cannot do even that, you still get neatly laid-out text.
 
 [Русская версия](README.ru.md)
 
+![The --tui editor: the source on the left, the live preview on the right](docs/screenshot-tui.png)
+
 ## Why
 
 Markdown is convenient to write but inconvenient to read in a terminal: a source
