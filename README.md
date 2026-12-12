@@ -69,6 +69,27 @@ toolchain, and it depends on the system:
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | Rust from the system packages |
 | Windows | WSL: there is no native build, and the Linux instructions apply inside |
 
+Python is not among the requirements: the tables that depend on Unicode are
+part of the source — punctuation and symbol categories in `src/unipunct.rs`,
+superscript and subscript characters in `src/math.rs`. Only the first table is
+generated, and only when the script itself changes or the project moves to a
+new version of Unicode:
+
+```sh
+python3 dev/gen_unipunct.py > src/unipunct.rs
+cargo fmt
+```
+
+Two things to know here. The script has no Unicode database of its own: it
+reads the one built into the Python that runs it. The committed table is
+Unicode 13.0.0, as in Python 3.9 and 3.10; under a newer Python the same
+command silently yields a different table. And the raw output of the script is
+not formatted: without `cargo fmt` it does not pass `cargo fmt --check`. The
+check of the second table, `dev/verify_script_glyphs.py`, depends on the
+Python's Unicode version in the same way: it passes under Python 3.9 and 3.10,
+and under newer versions reports the superscript letters that appeared in
+Unicode after 13.0.
+
 Step-by-step commands, ready-made binaries, and Midnight Commander are
 covered in [install.md](install.md) (in Russian).
 
