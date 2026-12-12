@@ -35,8 +35,10 @@ CommonMark 0.31.2 с таблицами и зачёркиванием из GFM. 
 
 ## Установка
 
-Проще всего — из crates.io: нужен только Rust 1.70 или новее, остальное cargo
-делает сам:
+Без компилятора — готовый бинарник со страницы
+[Releases](https://github.com/bkisonka/md2ansi/releases): Linux (x86_64 и arm64,
+статические) и macOS (Apple Silicon и Intel). Собрать самому проще всего из
+crates.io: нужен только Rust 1.70 или новее, остальное cargo делает сам:
 
 ```sh
 cargo install md2ansi
@@ -60,11 +62,11 @@ install -m 755 target/release/md2ansi ~/.local/bin/md2ansi
 | Система | Что понадобится |
 |:--|:--|
 | macOS | Xcode Command Line Tools и Rust (rustup или Homebrew) |
-| Linux | `gcc` и Rust; для сервера без компилятора — статический бинарник |
+| Linux | `gcc` и Rust; без компилятора — готовый бинарник |
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | Rust из пакетов системы |
 | Windows | WSL: нативной сборки нет, внутри действует инструкция для Linux |
 
-Пошаговые команды, бинарник для сервера и Midnight Commander — в [install.md](install.md).
+Пошаговые команды, готовые бинарники и Midnight Commander — в [install.md](install.md).
 
 ## Первый запуск
 
@@ -387,11 +389,12 @@ md2ansi --tui note.md    # сразу с файлом
 а `--width N` работает как потолок.
 
 Установка бинарника описана выше, в разделе «Установка». Секция для mc
-добавляется в пользовательский файл `~/.config/mc/mc.ext.ini`. Проще всего
-скопировать системный файл целиком и вставить секцию сразу после
-`[mc.ext.ini]`, но раньше системной `[markdown]`: если секция окажется ниже,
-файл откроется по системной, без рендера. Это тот же путь, который предлагает
-сам mc в меню F9 → Command → Edit extension file.
+добавляется в пользовательский файл `~/.config/mc/mc.ext.ini` — а если задана
+`XDG_CONFIG_HOME`, то в `$XDG_CONFIG_HOME/mc/mc.ext.ini`; реальный путь
+показывает `mc -F`. Проще всего скопировать системный файл целиком и вставить
+секцию сразу после `[mc.ext.ini]`, но раньше системной `[markdown]`: если
+секция окажется ниже, файл откроется по системной, без рендера. Это тот же
+путь, который предлагает сам mc в меню F9 → Command → Edit extension file.
 
 ```sh
 cp /opt/homebrew/etc/mc/mc.ext.ini ~/.config/mc/mc.ext.ini   # macOS, Homebrew

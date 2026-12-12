@@ -35,8 +35,11 @@ the reader already knows Markdown.
 
 ## Installation
 
-The easiest way is crates.io: all you need is Rust 1.70 or newer, and cargo
-does the rest:
+Without a compiler — a ready-made binary from the
+[Releases](https://github.com/bkisonka/md2ansi/releases) page: Linux (x86_64
+and arm64, static) and macOS (Apple Silicon and Intel). To build it
+yourself, the shortest route is crates.io: all you need is Rust 1.70 or
+newer, and cargo does the rest:
 
 ```sh
 cargo install md2ansi
@@ -60,12 +63,12 @@ toolchain, and it depends on the system:
 | System | What you need |
 |:--|:--|
 | macOS | Xcode Command Line Tools and Rust (rustup or Homebrew) |
-| Linux | `gcc` and Rust; for a server without a compiler, a static binary |
+| Linux | `gcc` and Rust; without a compiler, a ready-made binary |
 | FreeBSD, OpenBSD, NetBSD, DragonFly BSD | Rust from the system packages |
 | Windows | WSL: there is no native build, and the Linux instructions apply inside |
 
-Step-by-step commands, the static binary for a server, and Midnight Commander
-are covered in [install.md](install.md) (in Russian).
+Step-by-step commands, ready-made binaries, and Midnight Commander are
+covered in [install.md](install.md) (in Russian).
 
 ## First run
 
@@ -392,11 +395,13 @@ error). mc does not pass the viewer's width, so it is taken from the real
 terminal, and `--width N` works as an upper bound.
 
 Installing the binary is described above, in the "Installation" section. The
-section for mc is added to the user file `~/.config/mc/mc.ext.ini`. The easiest
-way is to copy the system file as a whole and paste the section right after
-`[mc.ext.ini]`, but before the system's `[markdown]`: if the section ends up
-lower, the file will open with the system one, without the render. It is the
-same path that mc itself offers in the menu F9 → Command → Edit extension file.
+section for mc is added to the user file `~/.config/mc/mc.ext.ini` — or to
+`$XDG_CONFIG_HOME/mc/mc.ext.ini` when `XDG_CONFIG_HOME` is set; `mc -F` shows
+the real path. The easiest way is to copy the system file as a whole and paste
+the section right after `[mc.ext.ini]`, but before the system's `[markdown]`:
+if the section ends up lower, the file will open with the system one, without
+the render. It is the same path that mc itself offers in the menu F9 →
+Command → Edit extension file.
 
 ```sh
 cp /opt/homebrew/etc/mc/mc.ext.ini ~/.config/mc/mc.ext.ini   # macOS, Homebrew
