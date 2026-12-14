@@ -112,7 +112,7 @@ and under newer versions reports the superscript letters that appeared in
 Unicode after 13.0.
 
 Step-by-step commands, ready-made binaries, and Midnight Commander are
-covered in [install.md](install.md) (in Russian).
+covered in [install.md](install.md).
 
 ## First run
 
