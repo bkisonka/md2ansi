@@ -389,7 +389,10 @@ diagrams (`architecture-beta`), C4 (`C4Context` and friends), `info` banners,
 and ZenUML (`zenuml`) from a `mermaid` fence with box-drawing characters —
 like formulas, without an engine and without a single external dependency.
 Whatever does not parse — a broken source, or a construct with no honest
-line drawing — is printed as the source, never as an error. In the source it is written
+line drawing — is printed as the source, never as an error. A live gallery
+with every type — [`diagrams.md`](diagrams.md) /
+[`diagrams.ru.md`](diagrams.ru.md): run `md2ansi diagrams.md` and scroll.
+In the source it is written
 like this:
 
 ```text
