@@ -392,6 +392,11 @@ Whatever does not parse — a broken source, or a construct with no honest
 line drawing — is printed as the source, never as an error. A live gallery
 with every type — [`diagrams.md`](diagrams.md) /
 [`diagrams.ru.md`](diagrams.ru.md): run `md2ansi diagrams.md` and scroll.
+In the editor (`--tui`) the gallery looks like this — the source on the
+left, the diagrams drawn on the right:
+
+![The diagrams gallery open in --tui: the mermaid source on the left, the diagrams drawn as images on the right](docs/screenshot-diagrams.png)
+
 In the source it is written
 like this:
 
