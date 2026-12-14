@@ -5,10 +5,13 @@
 текста с живым превью, стрелки, Ctrl+S с записью на диск, двойной Ctrl+Q
 с предупреждением, Ctrl+O, режимы правки/просмотра.
 
-Прогоны 7–12 — по ЭКРАНУ (dev/vt.py восстанавливает строки и курсор):
+Прогоны 7–15 — по ЭКРАНУ (dev/vt.py восстанавливает строки и курсор):
 Esc и пакеты клавиш, изменение размера окна, строка статуса ровно в
 ширину терминала, курсор в клетках (табы, широкие символы), файлы с CRLF,
-нарисованные формулы в живом превью, перенос строк в панели правки.
+нарисованные формулы в живом превью, перенос строк в панели правки,
+мышь (клик и колесо; отчёты терминала в форматах SGR и X10; --no-mouse).
+нарисованные диаграммы mermaid в живом превью (--mermaid=source),
+поиск по F3: поле в строке статуса, прыжки по совпадениям с заворотом.
 По подстрокам этого не проверить: кадр — это адресация курсора и текст.
 
 Запуск: python3 -I dev/tui-e2e.py
@@ -16,7 +19,9 @@ Esc и пакеты клавиш, изменение размера окна, с
 """
 import os
 import pty
+import re
 import shutil
+import tempfile
 import signal
 import struct
 import sys
@@ -29,7 +34,9 @@ import select
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vt import VT, display_width  # noqa: E402
 
-HOME_TEST = "/tmp/md2ansi-tui-test"
+# корень создаётся на прогон (tempfile): фиксированный /tmp-каталог
+# удалял чужие данные и ломал параллельные прогоны
+HOME_TEST = os.path.join(tempfile.gettempdir(), "md2ansi-tui-test")
 FRAME_START = b"\x1b[?25l\x1b[H"   # начало кадра md2ansi: спрятать курсор, домой
 # тестируется установленный бинарник; MD2ANSI_BIN — свежая сборка до установки
 # путь абсолютный: прогон с относительным путём запускает бинарник из другого cwd
@@ -100,6 +107,7 @@ class Screen:
         self.vt = VT(rows, cols)
         self.frames = 0      # сколько кадров приложение нарисовано с момента создания
         self.carry = b""
+        self.raw = bytearray()  # весь вывод приложения: режимы терминала в кадр не входят
 
     def pump(self, seconds, quiet=0.0):
         """Читать pty до `seconds` секунд; при quiet>0 — раньше, если настала
@@ -116,6 +124,7 @@ class Screen:
                     return
                 if not d:
                     return
+                self.raw.extend(d)
                 # начало кадра может разрезаться между чтениями — считаем с перекрытием
                 joined = self.carry + d
                 self.frames += joined.count(FRAME_START)
@@ -222,10 +231,10 @@ def esc_run(results):
 
     s.send(b"\x1b", 0.3)
     s.send(b"\x1b[15~", 0.6)                   # F5 → просмотр
-    view = "просмотр" in s.row(23) and s.editor(0) != "1 x# Esc"
+    view = "view" in s.row(23) and s.editor(0) != "1 x# Esc"
     s.send(b"\x1b[15~", 0.6)                   # F5 → правка
     results["Esc: после одиночного Esc F5 переключает режим"] = (
-        view and "ПРАВКА" in s.row(23) and s.editor(0) == "1 x# Esc"
+        view and "EDIT" in s.row(23) and s.editor(0) == "1 x# Esc"
     )
 
     s.send(b"\x13", 0.8)                       # Ctrl+S
@@ -266,7 +275,7 @@ def resize_run(results):
     s.send(b"\r", 0.8)                         # Enter → длинное предупреждение
     last = s.row(23)
     results["статус: длинное сообщение обрезано по ширину терминала"] = (
-        last.startswith(" есть несохранённые") and last.endswith("…")
+        last.startswith(" unsaved changes") and last.endswith("…")
         and display_width(last) == 50
     )
     # диалог занимает строки 4–21, первая и предпоследняя строки экрана — панели
@@ -285,8 +294,12 @@ def resize_run(results):
 
     s.send(b"\x0f", 0.6)                       # закрыть диалог
     s.send(b"y", 0.5)                          # правка: сообщение статуса сброшено
+    # пять подсказок в 80 колонок не влезают целиком: режим — всегда,
+    # предупреждение «несохранённых» сменено строкой режима
     results["статус: после правки вместо сообщения — строка режима"] = (
-        s.row(23).startswith(" doc.md 1:3 ● │ ПРАВКА") and "несохранённых" not in s.row(23)
+        s.row(23).startswith(" doc.md 1:3 ●")
+        and "│ EDIT │" in s.row(23)
+        and "unsaved" not in s.row(23)
     )
     s.kill()
 
@@ -385,11 +398,11 @@ def math_run(results):
     s.send(b"\x1bOF", 0.4)
     s.send(b"y", 0.5)
     results["формулы: непарный `$` — в счётчике линтера"] = (
-        "проблем: 1" in s.row(status) and preview(8) == "оборванная формула $xy"
+        "issues: 1" in s.row(status) and preview(8) == "оборванная формула $xy"
     )
     s.send(b"$", 0.5)
     results["формулы: закрытая вживую формула снята линтером и нарисована"] = (
-        "проблем" not in s.row(status) and preview(8) == "оборванная формула xy"
+        "issues" not in s.row(status) and preview(8) == "оборванная формула xy"
     )
     if not all(res for name, res in results.items() if name.startswith("формулы:")):
         print("--- формулы: превью и статус (в конце прогона) ---")
@@ -542,11 +555,355 @@ def wrap_run(results):
     s.kill()
 
 
+def sgr(button, x, y, final=b"M"):
+    """Отчёт мыши терминала в формате SGR: кнопка, клетка с 1."""
+    return b"\x1b[<%d;%d;%d%s" % (button, x, y, final)
+
+
+def x10(button, x, y):
+    """Отчёт мыши в старом формате: ESC [ M и три знака, каждый на 32 больше."""
+    return b"\x1b[M" + bytes((32 + button, 32 + x, 32 + y))
+
+
+# чем редактор прощается с терминалом: мышь выключена, основной экран, курсор виден
+LEAVE = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h"
+
+
+def cursor_pos(s):
+    """Позиция курсора из строки статуса: (строка, колонка) с 1; None — строки
+    позиции нет (там сообщение: подсказка, «правка»)."""
+    m = re.search(r" (\d+):(\d+)", s.row(s.rows - 1))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def mouse_run(results):
+    """Четырнадцатый прогон: мышь. Клик ставит курсор в нажатую клетку панели
+    правки, колесо прокручивает панель под указателем: окно панели правки едет
+    без курсора, превью перестаёт следовать за ним. Отчёты — настоящие
+    последовательности терминала, в обоих форматах. Раскладка (80 колонок):
+    панель правки — колонки 1–39, разделитель — 40; при 63 строках (последняя
+    пустая — конечный перевод строки) гуттер «NN », текст с 4-й клетки."""
+    def doc():
+        return "# Мышь\n\n" + "\n".join("- %02d abcdefghij" % i for i in range(1, 61)) + "\n"
+
+    fresh_dir()
+    open(HOME_TEST + "/mouse.md", "w").write(doc())
+    s = open_screen("mouse.md")
+    left = s.editor(0)
+    results["мышь: старт включает отчёт мыши (режимы 1000 и 1006)"] = (
+        b"\x1b[?1000h" in s.raw and b"\x1b[?1006h" in s.raw)
+
+    # строка 5 «- 03 abcdefghij», клетка 10 — шестой символ текста (перед «b»)
+    s.send(sgr(0, 10, 5))
+    results["мышь: клик ставит курсор в нажатую клетку"] = (s.vt.x, s.vt.y) == (9, 4)
+    s.send("XY".encode())
+    results["мышь: печать после клика идёт туда"] = (
+        s.editor(4) == " 5 - 03 aXYbcdefghij" and cursor_pos(s) == (5, 9))
+    # строка 4 из 15 символов занимает клетки 4–18: правее — её конец
+    s.send(sgr(0, 30, 4))
+    results["мышь: клик правее конца строки — в её конец"] = (
+        (s.vt.x, s.vt.y) == (18, 3) and cursor_pos(s) == (4, 16))
+    # гуттер — в начало строки; превью и разделитель курсор не трогают
+    s.send(sgr(0, 1, 6))
+    at_gutter = (s.vt.x, s.vt.y) == (3, 5)
+    s.send(sgr(0, 60, 10) + sgr(0, 40, 10))
+    results["мышь: гуттер — в начало строки; превью и разделитель — ничего"] = (
+        at_gutter and (s.vt.x, s.vt.y) == (3, 5) and cursor_pos(s) == (6, 1))
+    # старый формат (X10): клик работает, а отпускание и прочие кнопки в обоих
+    # форматах ничего не вставляют
+    s.send(x10(0, 10, 7))
+    after_x10 = (s.vt.x, s.vt.y) == (9, 6)
+    s.send(x10(3, 10, 7) + sgr(0, 10, 7, b"m") + sgr(2, 10, 7))
+    results["мышь: отчёт X10 работает; отпускание и прочие кнопки — ничего"] = (
+        after_x10 and (s.vt.x, s.vt.y) == (9, 6)
+        and s.editor(5) == " 6 - 04 abcdefghij" and s.editor(6) == " 7 - 05 abcdefghij"
+        and cursor_pos(s) == (7, 7))
+
+    # превью: колесо над ним прокручивает его и отрывает от курсора, пока тот
+    # на той же строке; сменил строку — снова следует за ним
+    s.send(sgr(0, 1, 1))                          # курсор на строку 1
+    follow = s.vt.cells(0, 40, 40)
+    s.send(sgr(65, 60, 5) * 3)                    # колесо вниз, над превью
+    scrolled = s.vt.cells(0, 40, 40)
+    stayed = s.editor(0) == left and cursor_pos(s) == (1, 1)
+    s.send(b"\x1bOC")                             # вправо: строка та же
+    same_row = s.vt.cells(0, 40, 40) == scrolled
+    s.send(b"\x1bOB")                             # вниз: строка другая
+    follows = s.vt.cells(0, 40, 40) != scrolled
+    s.send(b"\x1bOA")                             # вверх: позиция слежения прежняя
+    results["мышь: колесо над превью прокручивает превью, панель правки стоит"] = (
+        scrolled != follow and stayed)
+    results["мышь: превью снова следует за курсором, когда тот сменил строку"] = (
+        scrolled != follow and same_row and follows and s.vt.cells(0, 40, 40) == follow)
+
+    # панель правки: колесо едет окном, курсор остаётся в тексте на месте
+    s.send(sgr(65, 20, 5))                        # шаг — три экранные строки
+    one = s.editor(0) == " 4 - 02 abcdefghij"
+    s.send(sgr(65, 20, 5) * 30)                   # до упора: последняя строка — в нижнем ряду
+    bottom = s.editor(22) == "63" and s.editor(0) == "41 - 39 abcdefghij"
+    s.send(sgr(64, 20, 5) * 40)                   # до упора вверх
+    top = s.editor(0) == left
+    stayed = cursor_pos(s) == (1, 2)
+    s.send(sgr(65, 20, 5) * 2)
+    s.send(b"\x1bOC")                             # курсор сдвинулся — окно вернулось к нему
+    results["мышь: колесо над панелью правки едет окном, курсор стоит"] = (
+        one and bottom and top and stayed)
+    results["мышь: окно возвращается к курсору, когда тот сдвинулся"] = s.editor(0) == left
+
+    # правка в прокрученном окне видна: окно вернулось к курсору, буква — при нём
+    s.send(sgr(65, 20, 5) * 2)
+    s.send(b"Z")
+    results["мышь: правка в прокрученном окне возвращает его к курсору"] = (
+        s.editor(0) == " 1 # ZМышь" and cursor_pos(s) == (1, 4))
+
+    # диалог Ctrl+O: клик и колесо не действуют
+    s.send(b"\x0f")
+    opened = "open file" in s.vt.text()
+    pos = cursor_pos(s)
+    s.send(sgr(0, 20, 12) + sgr(65, 20, 12) + x10(0, 20, 12))
+    results["мышь: в диалоге Ctrl+O мышь не действует"] = (
+        opened and pos == (1, 4) and "open file" in s.vt.text() and cursor_pos(s) == pos)
+    s.send(b"\x0f")
+
+    # просмотр: колесо прокручивает рендер, клик ничего не делает
+    s.send(b"\x1b[15~")
+    view = s.vt.cells(0, 0, 80)
+    s.send(sgr(65, 40, 5) * 2 + sgr(0, 10, 5))
+    scrolled_view = s.vt.cells(0, 0, 80) != view
+    s.send(b"\x1b[15~")
+    results["мышь: в просмотре колесо прокручивает рендер, клик — ничего"] = (
+        scrolled_view and "EDIT" in s.row(23) and s.editor(0) == " 1 # ZМышь")
+
+    # выход: отчёт мыши выключается (буфер грязный — Ctrl+Q дважды)
+    s.send(b"\x11")
+    s.send(b"\x11", 0.8)
+    s.pump(0.5)
+    results["мышь: на выходе отчёт мыши выключен"] = (
+        not s.alive() and bytes(s.raw).endswith(LEAVE))
+    s.kill()
+
+    # короткий текст с перенесённой строкой (гуттер «N »): клики по экранным
+    # строкам, правее конца ряда, ниже текста; короткий текст колесом не едет
+    fresh_dir()
+    open(HOME_TEST + "/wrap.md", "w").write(
+        "# Заголовок\n\n- " + " ".join(["слово"] * 14) + "\n\nконец\n")
+    s = open_screen("wrap.md")
+    s.send(sgr(0, 6, 5))                         # третья экранная строка, 4-й символ
+    third = (s.vt.x, s.vt.y) == (5, 4)
+    s.send(sgr(0, 39, 4))                        # вторая строка, правее конца ряда
+    row_end = (s.vt.x, s.vt.y) == (37, 3)
+    s.send(b"\x1bOF")                            # End — в ту же клетку
+    results["мышь: клик по перенесённой строке — по её экранным строкам"] = (
+        third and row_end and (s.vt.x, s.vt.y) == (37, 3))
+    s.send(sgr(0, 10, 15))                       # ниже текста — в конец: строка 6, пустая
+    results["мышь: клик ниже текста — курсор в конец текста"] = (s.vt.x, s.vt.y) == (2, 7)
+    s.send(x10(0, 5, 1) + x10(65, 10, 9))        # X10: клик в начало и колесо вниз
+    s.send(b"\x11")
+    s.pump(0.5)
+    ok = (s.editor(0) == "1 # Заголовок" and not s.alive() and bytes(s.raw).endswith(LEAVE))
+    if not ok:
+        print("--- X10 отладка: editor0 =", repr(s.editor(0)),
+              "| alive =", s.alive(), "| хвост =", bytes(s.raw[-60:]))
+    results["мышь: X10 — клик работает, короткий текст колесом не едет"] = ok
+    s.kill()
+
+    # --no-mouse: терминал не захватывается, отчёты (если и пришли) не действуют
+    fresh_dir()
+    open(HOME_TEST + "/mouse.md", "w").write(doc())
+    s = open_screen("mouse.md", flags=("--no-mouse",))
+    off = b"\x1b[?1000l" in s.raw and b"\x1b[?1000h" not in s.raw
+    s.send(sgr(0, 10, 5) + x10(0, 10, 5) + sgr(65, 20, 5))
+    s.send(b"\x11")
+    s.pump(0.5)
+    results["мышь: --no-mouse — отчёт выключен, клики и колесо не действуют"] = (
+        off and s.editor(0) == " 1 # Мышь" and s.editor(4) == " 5 - 03 abcdefghij"
+        and not s.alive() and bytes(s.raw).endswith(LEAVE))
+    s.kill()
+
+
+def mermaid_run(results):
+    """Пятнадцатый прогон: диаграммы mermaid в живом превью. Цветной профиль
+    терминала (C256 — harness даёт TERM=xterm-256color) рисует схему точками
+    Брайля: рамки узлов, линии и стрелки — точками, подписи узлов и рёбер —
+    текстом рядом с точками. Пока в схеме печатается недописанная строка,
+    превью показывает исходник — блоком кода, как любой забор; строка
+    стёрта — картинка на месте. --mermaid=source и в превью оставляет
+    исходник. Тип, который не рисуется, — тоже исходник."""
+    fresh_dir()
+    open(HOME_TEST + "/mermaid.md", "w").write(
+        "# Схема\n\n"
+        "```mermaid\n"
+        "flowchart TD\n"
+        "  A[Alpha] -->|yes| B[Beta]\n"
+        "  B -.->|again| A\n"
+        "```\n"
+    )
+    s = open_screen("mermaid.md")
+    split = (s.cols - 1) // 2 + 1          # правая панель — за разделителем
+
+    def preview():
+        return [s.vt.cells(y, split, s.cols).strip() for y in range(s.rows - 1)]
+
+    # снимок превью на каждый шаг: печатать его в дампе провала можно только
+    # ДО s.kill() — после kill() preview() читает мёртвый экран
+    snapshots = {}
+
+    def dots(t):
+        return sum(1 for ch in t if "\u2800" <= ch <= "\u28ff")
+
+    rows = preview()
+    text = "\n".join(rows)
+    snapshots["картинка"] = rows
+    results["mermaid: блок-схема нарисована в превью"] = (
+        dots(text) > 40 and "Alpha" in text and "Beta" in text
+    )
+    results["mermaid: подписи рёбер — обе в строке картинки"] = (
+        any("yes" in r and "again" in r for r in rows)
+    )
+    results["mermaid: в превью картинка, а не исходник"] = (
+        "flowchart" not in text and "-->" not in text and "```" not in text
+    )
+    # в конец последней строки с текстом схемы (строки 3–5 забора; файл с
+    # завершающим переводом строки даёт хвостовую пустую строку 7)
+    s.send(b"\x1bOB" * 12, 0.8)            # вниз до упора
+    s.send(b"\x1bOA" * 2, 0.4)             # на строку с ребром цикла
+    s.send(b"\x1bOF", 0.4)                 # в её конец
+    s.send(b"\r", 0.4)                     # новая строка внутри забора
+    s.send(b"  A -->", 0.6)                # связь без узла: схема не разобралась
+    rows = preview()
+    text = "\n".join(rows)
+    snapshots["недописанная строка"] = rows
+    results["mermaid: недописанная строка схемы — превью показывает исходник"] = (
+        "flowchart TD" in text and "┌───────┐" not in text
+        and any(r == "A -->" for r in rows)
+    )
+    s.send(b"\x7f" * 6, 0.6)               # стереть «  A -->»
+    s.send(b"\x7f", 0.6)                   # убрать пустую строку
+    rows = preview()
+    text = "\n".join(rows)
+    snapshots["стёртая строка"] = rows
+    results["mermaid: стёртая строка — картинка вернулась"] = (
+        dots(text) > 40
+        and "Alpha" in text
+        and "flowchart" not in text
+    )
+    s.kill()
+
+    # --mermaid=source: и в превью исходник
+    s = open_screen("mermaid.md", flags=("--mermaid=source",))
+    rows = preview()
+    text = "\n".join(rows)
+    snapshots["--mermaid=source"] = rows
+    results["mermaid: --mermaid=source — в превью исходник"] = (
+        "flowchart TD" in text and "A[Alpha] -->|yes| B[Beta]" in text
+        and dots(text) == 0
+    )
+    s.kill()
+
+    # тип, который не рисуется, — исходник; редактор жив. sequenceDiagram
+    # давно рисуется, поэтому «не рисуется» проверяем на незнакомом типе —
+    # как в non-tty-прогоне
+    open(HOME_TEST + "/other.md", "w").write(
+        "```mermaid\nunknownDiagram\n  A --> B\n```\n"
+    )
+    s = open_screen("other.md")
+    rows = preview()
+    text = "\n".join(rows)
+    snapshots["неизвестный тип"] = rows
+    results["mermaid: тип, который не рисуется, — исходник в превью"] = (
+        "unknownDiagram" in text and "A --> B" in text and s.alive()
+    )
+    s.kill()
+
+    if not all(res for name, res in results.items() if name.startswith("mermaid:")):
+        print("--- mermaid: превью упавших проверок ---")
+        for name, res in results.items():
+            if name.startswith("mermaid:") and not res:
+                print("ПРОВАЛ:", name)
+        for label, snap in snapshots.items():
+            print(f"--- {label} ---")
+            for r in snap:
+                print(repr(r))
+
+
+def search_run(results):
+    """Шестнадцатый прогон: поиск по F3. F3 открывает поле в строке статуса,
+    счётчик совпадений при наборе; Enter и F3 — к следующему совпадению с
+    заворотом к началу; Esc закрывает поле и СБРАСЫВАЕТ запрос с подсветкой,
+    курсор остаётся на совпадении. В поле Ctrl+Q закрывает поле, а не
+    редактор."""
+    fresh_dir()
+    open(HOME_TEST + "/find.md", "w").write(
+        "первая строка\n"
+        "вторая упоминает мир\n"
+        "третья строка без него\n"
+        "четвёртая: мир снова\n"
+    )
+    s = open_screen("find.md")
+    status = s.rows - 1
+
+    def st():
+        return s.row(status).rstrip()
+
+    s.send(b"\x1b[13~", 0.5)          # F3
+    results["поиск: F3 открывает поле"] = "find: " in st()
+    for c in "мир":
+        s.send(c.encode(), 0.3)
+    results["поиск: счётчик совпадений при наборе"] = "matches: 2" in st()
+    s.send(b"\r", 0.5)
+    results["поиск: Enter — к первому совпадению"] = "match 1 of 2" in st()
+    s.send(b"\r", 0.5)
+    results["поиск: Enter ещё раз — ко второму"] = "match 2 of 2" in st()
+    s.send(b"\r", 0.5)
+    results["поиск: заворот к первому"] = "match 1 of 2" in st()
+    # заворот привёл к первому совпадению: «вторая упоминает мир» — «м» в 18-й
+    s.send(b"\x1b", 0.5)              # Esc
+    bar = st()
+    results["поиск: Esc закрывает поле, курсор на совпадении"] = (
+        "поиск: " not in bar and "2:18" in bar
+    )
+    s.send(b"x", 0.4)                 # правка после закрытия — обычная
+    results["поиск: после Esc правка обычная"] = "2:19" in st() and "●" in st()
+    s.send(b"\x7f", 0.4)              # убрать x
+    # Esc сбрасывает запрос: открывшееся поле пустое
+    s.send(b"\x1b[13~", 0.4)
+    results["поиск: Esc сбрасывает запрос"] = (
+        "find: ▌" in st() and "мир▌" not in st()
+    )
+    for c in "мир":
+        s.send(c.encode(), 0.3)
+    s.send(b"\r", 0.5)                # Enter — от курсора к следующему: 4:12
+    results["поиск: Enter после нового поиска — ко второму"] = (
+        "match 2 of 2" in st()
+    )
+    s.send(b"\x7f" * 3, 0.4)          # стереть запрос
+    s.send("нет".encode(), 0.4)
+    s.send(b"\r", 0.4)
+    results["поиск: без совпадений поле живо"] = "no matches" in st()
+    s.send(b"\x1b", 0.4)
+    s.send(b"\x1b[13~", 0.4)          # поле снова
+    s.send(b"\x11", 0.4)              # Ctrl+Q в поле
+    results["поиск: Ctrl+Q в поле закрывает поле, не редактор"] = (
+        "поиск: " not in st() and s.alive()
+    )
+    if not all(res for name, res in results.items() if name.startswith("поиск:")):
+        print("--- поиск: строка статуса (в конце прогона) ---")
+        for name, res in results.items():
+            if name.startswith("поиск:") and not res:
+                print("ПРОВАЛ:", name)
+        print(repr(st()))
+    s.kill()
+
+
 def main():
     if not os.path.exists(BIN):
         print("нет бинарника:", BIN)
         return 1
-    shutil.rmtree(HOME_TEST, ignore_errors=True)
+    # каталог теста — во временном корне с уникальным именем: чужой
+    # /tmp/md2ansi-tui-test не трогаем, прогоны параллельны
+    root = tempfile.mkdtemp(prefix="md2ansi-tui-")
+    global HOME_TEST
+    HOME_TEST = os.path.join(root, "home")
     os.makedirs(HOME_TEST)
     path = HOME_TEST + "/doc.md"
     open(path, "w").write("# Черновик\n\n#нет\n\nстарый текст\n")
@@ -574,7 +931,7 @@ def main():
     frame1 = bytes(buf).decode("utf-8", errors="replace")
     results["превью: новый пункт отрендерился"] = "новый пункт" in frame1
     results["статус: индикатор изменений ●"] = "●" in frame1[-1500:]
-    results["статус: счётчик линта (|нет после #)"] = "проблем" in frame1[-2000:]
+    results["статус: счётчик линта (|нет после #)"] = "issues" in frame1[-2000:]
 
     # стрелка вверх и home — навигация
     key(fd, buf, b"\x1bOA", 0.4)
@@ -583,7 +940,7 @@ def main():
     # Ctrl+S — сохранить
     key(fd, buf, b"\x13", 0.8)
     frame2 = bytes(buf).decode("utf-8", errors="replace")
-    results["Ctrl+S: статус «сохранено»"] = "сохранено" in frame2[-800:]
+    results["Ctrl+S: статус «сохранено»"] = "saved" in frame2[-800:]
     on_disk = open(path).read()
     results["диск: правки записаны"] = (
         "- новый пункт" in on_disk and "старый текст и" in on_disk
@@ -616,7 +973,7 @@ def main():
     key(fd, buf, b"x", 0.4)             # сделали грязным
     key(fd, buf, b"\x11", 0.6)          # Ctrl+Q → предупреждение
     frame3 = bytes(buf).decode("utf-8", errors="replace")
-    results["Ctrl+Q грязный: предупреждение"] = "несохранённые" in frame3[-900:]
+    results["Ctrl+Q грязный: предупреждение"] = "unsaved changes" in frame3[-900:]
     key(fd, buf, b"\x11", 0.6)          # повтор — выход
     time.sleep(0.3)
     try:
@@ -650,18 +1007,18 @@ def main():
     pump(1.5)
     key(fd, buf, b"\x0f", 0.8)                    # Ctrl+O
     frame4 = bytes(buf).decode("utf-8", errors="replace")
-    results["Ctrl+O: диалог открыт"] = "открыть файл" in frame4[-3000:]
-    results["Ctrl+O: фильтр .md подставлен"] = "фильтр:" in frame4[-3000:] and ".md" in frame4[-3000:]
+    results["Ctrl+O: диалог открыт"] = "open file" in frame4[-3000:]
+    results["Ctrl+O: фильтр .md подставлен"] = "filter:" in frame4[-3000:] and ".md" in frame4[-3000:]
     results["Ctrl+O: не-md скрыт"] = "картинка.txt" not in frame4[-3000:]
     results["Ctrl+O: авто-раскрытие заметок"] = "другая.md" in frame4[-3000:]
     key(fd, buf, b"\x1bOB" * 2, 0.4)              # к «другая.md»
     key(fd, buf, b"\r", 0.8)                      # открыть
     frame5 = bytes(buf).decode("utf-8", errors="replace")
-    results["Ctrl+O: файл открыт"] = "открыто: другая.md" in frame5[-1200:] and "содержимое из дерева" in frame5[-2500:]
+    results["Ctrl+O: файл открыт"] = "opened: другая.md" in frame5[-1200:] and "содержимое из дерева" in frame5[-2500:]
     if not results["Ctrl+O: файл открыт"]:
         print("--- frame5, что после Enter ---")
         print(repr(frame5[-700:]))
-    results["Ctrl+O: диалог закрылся"] = "открыть файл" not in frame5[-800:]
+    results["Ctrl+O: диалог закрылся"] = "open file" not in frame5[-800:]
     time.sleep(0.3)
     try:
         done, _ = os.waitpid(pid, os.WNOHANG)
@@ -695,7 +1052,7 @@ def main():
     key(fd, buf, b"\x0f", 0.8)
     frame6 = bytes(buf).decode("utf-8", errors="replace")
     results["Ctrl+O: относительный путь — файл виден"] = "заметка.md" in frame6[-3000:]
-    results["Ctrl+O: корень показан"] = "корень:" in frame6[-3000:]
+    results["Ctrl+O: корень показан"] = "root:" in frame6[-3000:]
     time.sleep(0.3)
     try:
         done, _ = os.waitpid(pid, os.WNOHANG)
@@ -728,15 +1085,15 @@ def main():
     key(fd, buf, "текст".encode(), 0.5)
     key(fd, buf, b"\x13", 0.6)                     # Ctrl+S → запрос имени
     frame7 = bytes(buf).decode("utf-8", errors="replace")
-    results["без файла: запрос имени"] = "сохранить как:" in frame7[-1100:]
+    results["без файла: запрос имени"] = "save as:" in frame7[-1100:]
     key(fd, buf, b"\r", 0.6)                       # пустой Enter → отмена
     frame8 = bytes(buf).decode("utf-8", errors="replace")
-    results["без файла: отмена пустым Enter"] = "отменено" in frame8[-1100:]
+    results["без файла: отмена пустым Enter"] = "cancelled" in frame8[-1100:]
     key(fd, buf, b"\x13", 0.6)                     # Ctrl+S снова
     key(fd, buf, "новый.md".encode(), 0.5)
     key(fd, buf, b"\r", 0.8)                       # сохранить
     frame9 = bytes(buf).decode("utf-8", errors="replace")
-    results["без файла: сохранено под именем"] = "сохранено: новый.md" in frame9[-1100:]
+    results["без файла: сохранено под именем"] = "saved: новый.md" in frame9[-1100:]
     results["без файла: диск записан"] = "Заметка" in open(HOME_TEST + "/новый.md").read()
     key(fd, buf, b"\x0f", 0.8)                     # Ctrl+O — диалог видит файл
     frame10 = bytes(buf).decode("utf-8", errors="replace")
@@ -777,11 +1134,11 @@ def main():
         # mark — в БАЙТАХ: режем байты, потом декодируем (символы ≠ байты)
         return bytes(buf)[mark:].decode("utf-8", errors="replace")
     phase = phase_from(phase0)
-    results["режимы: старт в правке"] = "ПРАВКА │" in phase and "1 # Режимы" in phase
+    results["режимы: старт в правке"] = "EDIT │" in phase and "1 # Режимы" in phase
     mark = len(buf)
     key(fd, buf, b"\x1b[15~", 0.8)                 # F5 → просмотр
     phase = phase_from(mark)
-    results["режимы: F5 → просмотр"] = "ПРОСМОТР │" in phase
+    results["режимы: F5 → просмотр"] = "VIEW │" in phase
     results["режимы: сырой текст скрыт"] = "1 # Режимы" not in phase
     mark = len(buf)
     key(fd, buf, b"\x1b[B" * 3, 0.5)               # прокрутка вниз
@@ -791,7 +1148,7 @@ def main():
     mark = len(buf)
     key(fd, buf, b"\x12", 0.8)                     # Ctrl+R → правка
     phase = phase_from(mark)
-    results["режимы: Ctrl+R → правка"] = "ПРАВКА │" in phase and "1 # Режимы" in phase
+    results["режимы: Ctrl+R → правка"] = "EDIT │" in phase and "1 # Режимы" in phase
     mark = len(buf)
     key(fd, buf, "проба".encode(), 0.5)            # правка работает
     phase = phase_from(mark)
@@ -826,6 +1183,9 @@ def main():
     math_run(results)
     wrap_run(results)
     bracket_run(results)
+    mouse_run(results)
+    mermaid_run(results)
+    search_run(results)
 
     ok = True
     for name, res in results.items():

@@ -79,16 +79,33 @@ pub fn tail_to_width(s: &str, max: usize) -> String {
 const ZERO_WIDTH: &[(u32, u32)] = &[
     (0x0300, 0x036F), // combining diacritical marks
     (0x0483, 0x0489),
-    (0x0591, 0x05C7), // ивритские огласовки
+    // ивритские огласовки: точно по kitty — пунктуация (0x5BE, 0x5C0,
+    // 0x5C3, 0x5C6) занимает клетку
+    (0x0591, 0x05BD),
+    (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2),
+    (0x05C4, 0x05C5),
+    (0x05C7, 0x05C7),
     (0x0610, 0x061A),
     (0x064B, 0x065F),
     (0x0670, 0x0670),
-    (0x06D6, 0x06DC),
+    (0x06D6, 0x06DD),
     (0x06DF, 0x06E4),
+    (0x06E8, 0x06E8),
+    (0x06EC, 0x06ED),
     (0x0711, 0x0711),
     (0x0730, 0x074A),
     (0x07A6, 0x07B0),
-    (0x0816, 0x082D),
+    // диакритики kitty для рядов/колонок картинок-заполнителей: нулевая
+    // ширина ровно у тех, кого kitty меряет нулём (её таблицы, Unicode 17);
+    // диакритики-буквы и несоставные знаки (0x370, 0x6E5, 0x81A…) — клетка
+    (0x07EC, 0x07F2),
+    // самаритянские объединяющие: точно по kitty — Lm-буквы (0x81A, 0x824,
+    // 0x828) и несоставные занимают клетку
+    (0x0816, 0x0819),
+    (0x081B, 0x0823),
+    (0x0825, 0x0827),
+    (0x0829, 0x082D),
     (0x0900, 0x0902),
     (0x093A, 0x093A),
     (0x093C, 0x093C),
@@ -98,16 +115,44 @@ const ZERO_WIDTH: &[(u32, u32)] = &[
     (0x0E31, 0x0E31), // тайские гласные/тональные
     (0x0E34, 0x0E3A),
     (0x0E47, 0x0E4E),
-    (0x1AB0, 0x1AFF),
+    (0x0F83, 0x0F84),
+    (0x0F87, 0x0F87),
+    (0x135E, 0x135F),
+    (0x193B, 0x193B),
+    (0x1A18, 0x1A18),
+    (0x1A76, 0x1A7C),
+    // объединяющие extended: точно по kitty — несоставные (0x1ADE..0x1AFF
+    // в Unicode 17) занимают клетку
+    (0x1AB0, 0x1ADD),
+    (0x1AE0, 0x1AEB),
+    (0x1B6C, 0x1B6C),
+    (0x1B6E, 0x1B73),
+    (0x1CD1, 0x1CD2),
+    (0x1CDB, 0x1CDC),
+    (0x1CE1, 0x1CE1),
     (0x1DC0, 0x1DFF),
     (0x200B, 0x200F), // ZWSP..RLM
     (0x202A, 0x202E), // bidi-управляющие
     (0x2060, 0x2064),
     (0x206A, 0x206F),
     (0x20D0, 0x20F0),
+    (0x2CF0, 0x2CF1),
+    (0x2DE1, 0x2DFF),
+    (0xA670, 0xA670),
+    (0xA67D, 0xA67D),
+    (0xA6F1, 0xA6F1),
+    (0xA8E1, 0xA8F1),
+    (0xAAB3, 0xAAB4),
+    (0xAAB8, 0xAAB8),
+    (0xAABF, 0xAABF),
     (0xFE00, 0xFE0F), // variation selectors
     (0xFE20, 0xFE2F),
     (0xFEFF, 0xFEFF), // BOM
+    (0x10A39, 0x10A39),
+    (0x1D186, 0x1D18A),
+    (0x1D1AB, 0x1D1AD),
+    (0x1D243, 0x1D244),
+    (0x1F3FB, 0x1F3FF), // модификаторы тона эмодзи: не рисуются сами
 ];
 
 const WIDE: &[(u32, u32)] = &[
@@ -230,5 +275,35 @@ mod tests {
         assert_eq!(tail_to_width("abc.def", 10), "abc.def");
         assert_eq!(tail_to_width("世界人", 4), "界人", "хвост по клеткам");
         assert_eq!(tail_to_width("abc", 0), "");
+    }
+}
+
+#[cfg(test)]
+mod diacritic_width_tests {
+    use super::*;
+
+    /// ширина диакритик — как их меряет kitty (её таблицы ширины):
+    /// нулевая у годных номеров, кроме U+06DD и U+1CE1 — они не приклеиваются
+    /// к заполнителю (не Extend), но kitty рисует их невидимыми; негодные же
+    /// диакритики-буквы занимают клетку
+    #[test]
+    fn diacritics_have_the_width_kitty_gives_them() {
+        for n in 1..=crate::render_terminal::DIACRITICS {
+            let cp = crate::render_terminal::diacritic(n);
+            let w = char_width(cp);
+            let expected = if crate::render_terminal::diacritic_joins(n) {
+                0
+            } else {
+                1
+            };
+            // исключение — не-Extend, но нулевой ширины: 77 = U+06DD, 165 = U+1CE1
+            if matches!(n, 77 | 165) {
+                assert_eq!(w, 0, "диакритика {n}");
+            } else {
+                assert_eq!(w, expected, "диакритика {n}");
+            }
+        }
+        // сам заполнитель — одна клетка
+        assert_eq!(char_width('\u{10EEEE}'), 1);
     }
 }

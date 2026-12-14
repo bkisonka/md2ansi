@@ -1,10 +1,10 @@
 [package]
 name = "md2ansi"
-version = "0.8.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.70"
 license = "MIT"
-description = "Markdown -> ANSI для терминала: верный порт парсера md-reader (CommonMark 0.31.2 + GFM-таблицы/зачёркивание) + формулы"
+description = "Markdown to ANSI for the terminal: a faithful port of the md-reader parser (CommonMark 0.31.2 + GFM tables/strikethrough), LaTeX formulas drawn in Unicode, and mermaid diagrams as drawings; includes a --tui editor with a live preview"
 repository = "https://github.com/bkisonka/md2ansi"
 documentation = "https://docs.rs/md2ansi"
 readme = "README.md"

@@ -32,11 +32,26 @@ pub struct RefDef {
 
 /* ===== Маска дословных зон для линтера (M5) ===== */
 
+/// Незакрытый забор кода — данные для линтера и автофикса. Автофикс ставит
+/// закрыватель по ним, а не по своему линейному скану: второй сканер
+/// расходился с парсером и портил корректные блоки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnclosedFence {
+    /// строка документа — открыватель
+    pub open: usize,
+    /// строка документа — сразу за последней содержательной строкой блока
+    /// (хвостовые пустые строки контейнера остаются за закрывателем)
+    pub end: usize,
+    /// знак и длина ограждения открывателя: закрыватель той же длины
+    pub ch: u8,
+    pub len: usize,
+}
+
 #[derive(Default)]
 pub struct Mask {
     /// строки внутри кода: забор или блок с отступом
     pub fenced: Vec<bool>,
-    pub unclosed: Vec<usize>,
+    pub unclosed: Vec<UnclosedFence>,
     /// строки внутри блока формулы `$$` или `\[` — та же дословная зона, что и забор
     pub math: Vec<bool>,
     /// незакрытый блок формулы: (строка открывателя, строка сразу за блоком) —
@@ -49,8 +64,8 @@ pub struct Mask {
     /// строки инлайн-формул — по одной записи на строку формулы: что линтеру
     /// и автофиксу нельзя считать содержимым строки
     pub inline_math: Vec<MathLine>,
-    /// то же для код-спанов, пересекающих строки: их кавычки — содержимое кода,
-    /// а не незакрытый код-спан, и хвостовые пробелы на стыке не правятся
+    /// то же для код-спанов (включая однострочные): их кавычки — содержимое
+    /// кода, а не незакрытый код-спан, и хвостовые пробелы на стыке не правятся
     pub inline_code: Vec<MathLine>,
 }
 
@@ -70,7 +85,7 @@ pub enum Unpaired {
 /// Дословная инлайн-зона (формула или код-спан) на строке документа: строка
 /// может заходить в неё целиком или начинаться/кончаться внутри (зона
 /// пересекает строки).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MathLine {
     /// абсолютная строка
     pub line: usize,
@@ -80,6 +95,9 @@ pub struct MathLine {
     pub ticks_plain: usize,
     /// строка кончается внутри зоны — она продолжается на следующей
     pub open_end: bool,
+    /// часть зоны на этой строке — её фрагмент текста: линтер и автофикс
+    /// находят его в строке документа и получают диапазон дословных байтов
+    pub text: String,
 }
 
 pub struct BlockCtx<'c> {
@@ -483,6 +501,75 @@ struct LinkDefScan {
 /// scanLinkDef: многострочный разбор «[метка]: адрес "заголовок"» с начала
 /// абзаца; метка может занимать несколько строк, адрес отделён пробелами
 /// (с одним переносом), заголовок расширяется на строки.
+/// Сканер адреса ссылки — общий для inline `[x](…)` и определений `[x]: …`.
+/// Угловая форма `<…>`: без переносов и неэкранированных `<`, пробелы можно;
+/// голая: кончается первым пробелом (пробелов внутри не бывает вовсе —
+/// «foo(a b)» не адрес), скобки сбалансированы. Возвращает
+/// (адрес, конец, угловая форма — пустой адрес в ней валиден)
+pub(crate) fn scan_link_dest(s: &str, k: usize) -> Option<(String, usize, bool)> {
+    let b = s.as_bytes();
+    if b.get(k) == Some(&b'<') {
+        let mut j = k + 1;
+        while j < b.len() {
+            let c = b[j];
+            if c == b'\n' {
+                return None; // в угловом адресе переноса быть не может
+            }
+            if c == b'\\' {
+                j += 2;
+                continue;
+            }
+            if c == b'<' {
+                return None;
+            }
+            if c == b'>' {
+                return Some((s[k + 1..j].to_string(), j + 1, true));
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let mut bal = 0i64;
+    let mut d = String::new();
+    let mut j = k;
+    while j < b.len() {
+        let c = b[j];
+        if c == b'\\' && j + 1 < b.len() {
+            // экранирование переносится целиком: слеш и СИМВОЛ за ним
+            let next = s[j + 1..].chars().next().unwrap();
+            d.push('\\');
+            d.push(next);
+            j += 1 + next.len_utf8();
+            continue;
+        }
+        if crate::util::is_ascii_ws(c as char) {
+            break;
+        }
+        if c == b'(' {
+            bal += 1;
+            d.push('(');
+            j += 1;
+            continue;
+        }
+        if c == b')' {
+            if bal == 0 {
+                break;
+            }
+            bal -= 1;
+            d.push(')');
+            j += 1;
+            continue;
+        }
+        let ch_len = s[j..].chars().next().map(char::len_utf8).unwrap_or(1);
+        d.push_str(&s[j..j + ch_len]);
+        j += ch_len;
+    }
+    if bal != 0 {
+        return None; // незакрытые скобки в адресе
+    }
+    Some((d, j, false))
+}
+
 fn scan_link_def(s: &str) -> Option<LinkDefScan> {
     let b = s.as_bytes();
     let mut i = 0;
@@ -533,75 +620,16 @@ fn scan_link_def(s: &str) -> Option<LinkDefScan> {
             _ => break,
         }
     }
-    // адрес
+    // адрес — общий сканер с inline-ссылкой: одна арифметика запрещённых
+    // знаков у обеих форм
     let dest: String;
-    if b.get(k) == Some(&b'<') {
-        let mut close = None;
-        let mut j = k + 1;
-        while j < b.len() {
-            let c = b[j];
-            if c == b'\n' {
-                return None; // в угловом адресе переноса быть не может
-            }
-            if c == b'\\' {
-                j += 2;
-                continue;
-            }
-            if c == b'<' {
-                return None;
-            }
-            if c == b'>' {
-                close = Some(j);
-                break;
-            }
-            j += 1;
+    match scan_link_dest(s, k) {
+        // пустой адрес валиден только в угловой форме (`[foo]: <>`)
+        Some((d, next, angle)) if angle || !d.is_empty() => {
+            dest = d;
+            k = next;
         }
-        let close = close?;
-        dest = s[k + 1..close].to_string();
-        k = close + 1;
-    } else {
-        let mut bal = 0i64;
-        let mut d = String::new();
-        let mut j = k;
-        while j < b.len() {
-            let c = b[j];
-            if c == b'\\' && j + 1 < b.len() {
-                // экранирование переносится целиком: слеш и СИМВОЛ за ним —
-                // срез по байтам разрезал двухбайтовый символ и паниковал
-                let next = s[j + 1..].chars().next().unwrap();
-                d.push('\\');
-                d.push(next);
-                j += 1 + next.len_utf8();
-                continue;
-            }
-            if crate::util::is_ascii_ws(c as char) && bal == 0 {
-                break;
-            }
-            if c == b'(' {
-                bal += 1;
-                d.push('(');
-                j += 1;
-                continue;
-            }
-            if c == b')' {
-                if bal == 0 {
-                    break;
-                }
-                bal -= 1;
-                d.push(')');
-                j += 1;
-                continue;
-            }
-            // много-байтовый символ копируем целиком (граница уже на j)
-            let ch_len = s[j..].chars().next().map(char::len_utf8).unwrap_or(1);
-            d.push_str(&s[j..j + ch_len]);
-            j += ch_len;
-        }
-        if bal != 0 || d.is_empty() {
-            return None;
-        }
-        dest = d;
-        k = j;
+        _ => return None,
     }
     // заголовок — пробуем, только если после адреса есть пробелы (или перенос)
     let mut title = None;
@@ -886,6 +914,37 @@ fn lone_dollars(line: &str) -> bool {
     matches!(delim_at(line), Some((k, b'$')) if only_spaces(&line[k..]))
 }
 
+/// Абзац с открытым разделителем `$$…` или `\[…`: прерыватель (список,
+/// заголовок и т.п.), вставший между открывателем и закрывающей, не рвёт
+/// блок, если пара подтверждается дальше — до пустой строки. `Some(j)` —
+/// строка `lines`, на которой пара закрылась; строки `from..=j` остаются
+/// абзацем, и рендер режет их на текст и выключную формулу. Непарный `$$x`
+/// без закрывателя абзац не поглощает: `None` — прерыватель рвёт как раньше
+fn display_pair_end(
+    buf: &[String],
+    scan_from: usize,
+    from: usize,
+    lines: &[String],
+    tabs: &Tabs,
+    refs: &Refs,
+) -> Option<usize> {
+    let mut joined = buf[scan_from..].join("\n");
+    for (j, line) in lines[from..].iter().enumerate() {
+        let l = tabs.expand(line);
+        if is_blank_line(&l) {
+            return None; // через пустую строку пара не тянется
+        }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(para_line(&l));
+        if crate::inline::display_pair_closed(&joined, refs) {
+            return Some(from + j);
+        }
+    }
+    None
+}
+
 /// Текст абзаца, открытого на конце `lines`: строки от `scan_from`, а если
 /// дальше них есть граница абзаца, то от неё. Граница — пустая строка или
 /// строка, открывающая другой блок (она не бывает строкой абзаца).
@@ -972,6 +1031,14 @@ pub fn split_cells(line: &str) -> Vec<String> {
     let mut chars = l.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
+            // `\|` — литеральная черта в ячейке: разделителем не была и
+            // остаётся символом содержимого, слеш снимается до инлайн-разбора
+            // (иначе он выживал внутри код-спана ячейки). Прочие `\X` — пары
+            if chars.peek() == Some(&'|') {
+                chars.next();
+                cur.push('|');
+                continue;
+            }
             cur.push(c);
             if let Some(&nc) = chars.peek() {
                 cur.push(nc);
@@ -988,6 +1055,25 @@ pub fn split_cells(line: &str) -> Vec<String> {
     }
     cells.push(js_trim(&cur).to_string());
     cells
+}
+
+/// Таблица кончается пустой строкой или началом другого блока уровня:
+/// забор, блок/строка формулы, ATX-заголовок, цитата, список, тематический
+/// разрыв, код с отступом (GFM spec). Строка без `|` таблицей продолжается
+pub(crate) fn stops_table(l: &str) -> bool {
+    if js_trim(l).is_empty() {
+        return true;
+    }
+    if leading_spaces(l) >= 4 {
+        return true;
+    }
+    fence_at(l).is_some()
+        || matches!(math_open_at(l), Some(MathOpen::Multi))
+        || match_atx_empty(l).is_some()
+        || match_atx_content(l).is_some()
+        || is_thematic(l)
+        || is_quote_line(l)
+        || item_head(l).is_some()
 }
 
 /// isTableSep: линейная проверка (в JS регулярка давала катастрофический бэктрекинг).
@@ -1185,7 +1271,13 @@ fn parse_list(
     } else {
         h.marker.clone()
     };
-    let ordered_delim = if ordered { h.marker.as_bytes()[1] } else { 0 };
+    // разделитель — ПОСЛЕДНИЙ байт маркера: у «10.» второй байт — цифра,
+    // и сравнение по нему склеивало «10.» с «20)» и рвало 9./10./11.
+    let ordered_delim = if ordered {
+        h.marker.as_bytes().last().copied().unwrap_or(0)
+    } else {
+        0
+    };
     // afterMarker = длина пробельного прогона после маркера
     // (в JS — m[3].length − m[4].length)
     let after_of = |hm: &ItemHead| -> usize { hm.tail.chars().count() };
@@ -1297,7 +1389,7 @@ fn parse_list(
                 let ord_here = is_ord.unwrap_or(false);
                 !(ord_here != ordered
                     || (!ord_here && hm.marker != bullet_ch)
-                    || (ord_here && hm.marker.as_bytes()[1] != ordered_delim))
+                    || (ord_here && hm.marker.as_bytes().last() != Some(&ordered_delim)))
             }
             _ => true,
         };
@@ -1359,7 +1451,9 @@ fn parse_list(
         // ленивое продолжение: строка-маркер на уровне списка ленивой быть не
         // может — она либо продолжает список, либо разрывает его (напр. «3)»
         // после «2.»)
-        if para_open && !marker_at_level {
+        // в открытый дословный блок (забор, формула) ленивое продолжение
+        // не заходит — иначе соседний текст вталкивался в код с меткой LAZY_MARK
+        if para_open && !marker_at_level && open_fence.is_none() && !open_math {
             let next = next_ex(tabs, lines, i);
             // одинокая `$$`, закрывающая пару абзаца пункта, — его ленивая строка
             let closer = cur
@@ -1427,23 +1521,20 @@ fn parse_list(
             origin: &it.origin,
             mask: c.mask,
         });
-        // содержимое определений ссылок внутри пунктов в pass 1 не собирается
-        // (осознанная асимметрия с цитатами — сохранена из JS)
-        let body = if collect {
-            String::new()
-        } else {
-            parse_blocks(
-                tabs,
-                &it.content,
-                BlockOpts {
-                    refs,
-                    tight: !loose,
-                    depth: depth + 1,
-                    collect,
-                    ctx: item_ctx,
-                },
-            )
-        };
+        // определения ссылок внутри пунктов собираются в pass 1 рекурсивно,
+        // как в цитатах: определение из списка должно выигрывать у более
+        // позднего верхнеуровневого, а не быть невидимым первому проходу
+        let body = parse_blocks(
+            tabs,
+            &it.content,
+            BlockOpts {
+                refs,
+                tight: !loose,
+                depth: depth + 1,
+                collect,
+                ctx: item_ctx,
+            },
+        );
         // содержимое-блок (а не tight-абзац) печатается с новой строки после <li>
         let block_first = starts_block_tag(&body);
         let open_li = if (loose || block_first) && !body.is_empty() {
@@ -1485,18 +1576,28 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                 i += 1;
             }
             let unclosed = i >= lines.len();
-            if i < lines.len() {
-                i += 1;
-            }
-            mark_fenced(opts.ctx.as_ref(), open_idx, i, unclosed, open_idx);
-            if opts.collect {
-                continue;
-            }
             if unclosed {
-                // у незакрытого фенса хвостовые пустые строки не входят
+                // у незакрытого фенса хвостовые пустые строки не входят:
+                // ни в содержимое, ни в точку вставки закрывателя
                 while buf.last().map(|l| js_trim(l).is_empty()).unwrap_or(false) {
                     buf.pop();
                 }
+            }
+            let content_end = open_idx + 1 + buf.len();
+            if i < lines.len() {
+                i += 1;
+            }
+            mark_fenced(
+                opts.ctx.as_ref(),
+                open_idx,
+                i,
+                unclosed,
+                open_idx,
+                content_end,
+                Some((f.ch, f.len)),
+            );
+            if opts.collect {
+                continue;
             }
             let joined = verbatim_content(tabs, &buf, fence_indent);
             // info-строка: экранирования/entities снимаются, берётся первое слово
@@ -1578,7 +1679,7 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                 }
                 break;
             }
-            mark_fenced(opts.ctx.as_ref(), code_start, i, false, usize::MAX);
+            mark_fenced(opts.ctx.as_ref(), code_start, i, false, usize::MAX, i, None);
             while buf.last().map(|l| js_trim(l).is_empty()).unwrap_or(false) {
                 buf.pop();
             }
@@ -1620,6 +1721,11 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
             let mut buf: Vec<String> = Vec::new();
             let mut buf_origin: Vec<i64> = Vec::new();
             let mut para_open = false;
+            // открытый дословный блок: ленивое продолжение абзаца в него
+            // не заходит — иначе соседний текст вталкивался в код/формулу
+            // вместе с меткой LAZY_MARK (NUL в теле кода)
+            let mut open_fence: Option<Fence> = None;
+            let mut open_math = false;
             // строка buf, с которой абзац цитаты ещё не проверен на пару `$$`
             let mut scan_from = 0usize;
             while i < lines.len() {
@@ -1636,14 +1742,34 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                     if closer || js_trim(inner).is_empty() {
                         scan_from = buf.len();
                     }
+                    // границы дословных блоков: открыватель и закрыватель,
+                    // как их видит вложенный разбор
+                    if let Some(f) = &open_fence {
+                        if closes_fence(inner, f) {
+                            open_fence = None;
+                        }
+                    } else if open_math {
+                        if math_close_line(inner) {
+                            open_math = false;
+                        }
+                    } else if let Some(f) = fence_at(inner) {
+                        open_fence = Some(f);
+                    } else if matches!(math_open_at(inner), Some(MathOpen::Multi)) && !closer {
+                        // как и в списке: одинокая `$$`, закрывшая пару абзаца,
+                        // открывателем блока формулы не становится
+                        open_math = true;
+                    }
                     para_open = closer || para_open_after(inner);
                     i += 1;
                     continue;
                 }
                 let next = lines.get(i + 1).map(|l| tabs.expand(l));
-                // леничная строка `$$` тоже может оказаться закрывающей
+                // леничная строка `$$` тоже может оказаться закрывающей;
+                // в открытый дословный блок ленивое продолжение не заходит
                 if !js_trim(&ex).is_empty()
                     && para_open
+                    && open_fence.is_none()
+                    && !open_math
                     && (!interrupts_paragraph(&ex, next.as_deref())
                         || closes_open_display(&buf, scan_from, &ex, opts.refs))
                 {
@@ -1711,7 +1837,10 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                 // строка таблицы — вместе с её номером: инлайн-разбор ячейки
                 // отчётывает непарные `$` в строку документа
                 let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
-                while i < lines.len() && !js_trim(&lines[i]).is_empty() && lines[i].contains('|') {
+                // строка без `|` — тоже строка таблицы (одна ячейка): она
+                // дополняется пустыми до числа колонок. Таблицу рвут пустая
+                // строка и начало другого блока, как в спеке GFM
+                while i < lines.len() && !stops_table(&tabs.expand(&lines[i])) {
                     rows.push((i, split_cells(&tabs.expand(&lines[i]))));
                     i += 1;
                 }
@@ -1779,6 +1908,28 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
                     // одинокая `$$`, закрывающая пару, открытую строками
                     // абзаца выше, — его строка, а не открыватель нового блока
                     if !closes_open_display(&buf, scan_from, &l, opts.refs) {
+                        // открытый `$$…`/`\[…`: обычный прерыватель между
+                        // открывателем и закрывающей не рвёт блок, если пара
+                        // подтверждается дальше (до пустой строки) —
+                        // потребляется весь блок. Самостоятельные же блоки —
+                        // забор, голая `$$`, однострочная `$$x$$` — рвут
+                        // абзац как раньше
+                        if fence_at(&l).is_none()
+                            && math_open_at(&l).is_none()
+                            && !math_close_line(&l)
+                        {
+                            if let Some(end) =
+                                display_pair_end(&buf, scan_from, i, lines, tabs, opts.refs)
+                            {
+                                for line in &lines[i..=end] {
+                                    let lk = tabs.expand(line);
+                                    buf.push(para_line(&lk).to_string());
+                                }
+                                scan_from = buf.len();
+                                i = end + 1;
+                                continue;
+                            }
+                        }
                         break;
                     }
                     buf.push(para_line(&l).to_string());
@@ -1818,11 +1969,9 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
             continue;
         }
         if setext_line != -1 {
-            let joined = rest
-                .iter()
-                .map(|x| trim_end_sp(x))
-                .collect::<Vec<_>>()
-                .join("\n");
+            // хвост trimается у ОБЪЕДИНЁННОГО заголовка: подрезка каждой
+            // строки стирала «a  \n» — жёсткий перенос терялся
+            let joined = trim_end_sp(&rest.join("\n")).to_string();
             frags.push(format!(
                 "<h{setext}>{}</h{setext}>\n",
                 render_inline_in(&joined, &opts, first)
@@ -1844,13 +1993,19 @@ pub fn parse_blocks(tabs: &Tabs, lines: &[String], opts: BlockOpts) -> String {
 }
 
 /// Маска «строки внутри забора» для линтера (md-editor.js:869–876, 904–909).
-/// `unclosed_open` — индекс открывателя для списка незакрытых (usize::MAX — нет).
+/// `unclosed_open` — индекс открывателя для списка незакрытых (usize::MAX — нет);
+/// `content_end` — строка контейнера сразу за содержимым незакрытого блока,
+/// `fence` — знак и длина ограждения (`None` у блока с отступом, он не бывает
+/// незакрытым). Незакрытый блок помнится целиком: где открыт, где кончился
+/// контейнер и чем закрываться — автофиксу больше нечем это угадывать.
 fn mark_fenced(
     ctx: Option<&BlockCtx>,
     from: usize,
     to: usize,
     unclosed: bool,
     unclosed_open: usize,
+    content_end: usize,
+    fence: Option<(u8, usize)>,
 ) {
     let Some(ctx) = ctx else { return };
     let Some(mask) = ctx.mask else { return };
@@ -1862,13 +2017,21 @@ fn mark_fenced(
         }
     }
     if unclosed {
-        // строка ДОКУМЕНТА, как у блоков формул: внутри пункта списка индекс
+        // строки ДОКУМЕНТА, как у блоков формул: внутри пункта списка индекс
         // строки пункта на строку документа не похож
-        if let Some(&at) = ctx.origin.get(unclosed_open) {
-            if at >= 0 {
-                m.unclosed.push(at as usize);
-            }
-        }
+        let Some((ch, len)) = fence else { return };
+        let open = match ctx.origin.get(unclosed_open) {
+            Some(&at) if at >= 0 => at as usize,
+            _ => return,
+        };
+        let end = match ctx.origin.get(content_end) {
+            Some(&next) if next >= 0 => next as usize,
+            _ => match ctx.origin.get(content_end - 1) {
+                Some(&last) if last >= 0 => last as usize + 1,
+                _ => return,
+            },
+        };
+        m.unclosed.push(UnclosedFence { open, end, ch, len });
     }
 }
 

@@ -18,7 +18,8 @@
 use md2ansi::ansi::Profile;
 use md2ansi::lint::{fix, lint};
 use md2ansi::math::{MathMode, Scripts};
-use md2ansi::render_terminal::{render, RenderOpts};
+use md2ansi::mermaid::MermaidMode;
+use md2ansi::render_terminal::{render, Graphics, RenderOpts};
 use md2ansi::{Mask, MdParser, Unpaired};
 
 /// Команды LaTeX из разделов справочника: символы (Math symbols), функции,
@@ -477,11 +478,13 @@ fn html(md: &str) -> String {
 
 fn opts(profile: Profile, width: usize, math: MathMode) -> RenderOpts {
     RenderOpts {
+        graphics: Graphics::None,
         profile,
         width,
         wrap: true,
         osc8: false,
         math,
+        mermaid: MermaidMode::Render,
         scripts: Scripts::Unicode,
     }
 }

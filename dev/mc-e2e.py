@@ -27,6 +27,7 @@ import pty
 import re
 import select
 import shutil
+import tempfile
 import signal
 import struct
 import subprocess
@@ -39,7 +40,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vt import VT, display_width  # noqa: E402
 
-HOME = "/tmp/mc-home"          # чистый дом mc — детерминированное состояние панелей
+# чистый дом mc — детерминированное состояние панелей; корень создаётся
+# на прогон: фиксированные /tmp-каталоги удаляли чужие данные и ломали
+# параллельные прогоны
+HOME = "/tmp/mc-home"
 TESTDIR = "/tmp/mc-md-test"
 # путь абсолютный: прогон с относительным путём запускает бинарник из другого cwd
 BIN = os.path.abspath(os.environ.get("MD2ANSI_BIN") or os.path.expanduser("~/.local/bin/md2ansi"))
@@ -202,8 +206,10 @@ def math_checks():
 
 # ---------------------------------------------------------------- часть 2: живой mc
 def setup(view_cmd=None, open_cmd=None, edit_cmd=None, doc=DEMO):
-    shutil.rmtree(HOME, ignore_errors=True)
-    shutil.rmtree(TESTDIR, ignore_errors=True)
+    global HOME, TESTDIR
+    root = tempfile.mkdtemp(prefix="md2ansi-mc-")
+    HOME = os.path.join(root, "home")
+    TESTDIR = os.path.join(root, "data")
     os.makedirs(HOME + "/.config/mc")
     os.makedirs(TESTDIR)
     # только наша секция: тест не должен зависеть от mc.ext.ini пользователя.

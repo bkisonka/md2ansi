@@ -4,18 +4,21 @@
 
 use md2ansi::ansi::{ColorMode, Profile};
 use md2ansi::math::{MathMode, Scripts};
+use md2ansi::mermaid::MermaidMode;
 use support::json::parse_examples;
 
 mod support;
-use md2ansi::render_terminal::{render, RenderOpts};
+use md2ansi::render_terminal::{render, Graphics, RenderOpts};
 
 fn opts_for(profile: Profile) -> RenderOpts {
     RenderOpts {
+        graphics: Graphics::None,
         profile,
         width: 60,
         wrap: true,
         osc8: false,
         math: MathMode::Render,
+        mermaid: MermaidMode::Render,
         scripts: Scripts::Unicode,
     }
 }
@@ -168,6 +171,7 @@ fn math_fixture_keeps_formulas_whole() {
     ];
     for width in 8..=120usize {
         let opts = RenderOpts {
+            graphics: Graphics::None,
             width,
             math: MathMode::Source,
             ..opts_for(Profile::Text)
@@ -199,6 +203,7 @@ fn math_fixture_keeps_formulas_whole() {
     let out = render(
         &html,
         &RenderOpts {
+            graphics: Graphics::None,
             wrap: false,
             math: MathMode::Source,
             ..opts_for(Profile::Text)
@@ -230,6 +235,7 @@ fn math_fixture_renders_within_width() {
     ];
     for width in 8..=120usize {
         let opts = RenderOpts {
+            graphics: Graphics::None,
             width,
             ..opts_for(Profile::Text)
         };
@@ -260,6 +266,7 @@ fn math_fixture_renders_within_width() {
     let out = render(
         &html,
         &RenderOpts {
+            graphics: Graphics::None,
             width: 60,
             ..opts_for(Profile::Text)
         },
@@ -275,6 +282,7 @@ fn style_boundaries_do_not_split_words() {
         "Это **жирный**, `код`; a`b`c и [see the docs](http://x.y) ([см. **это**](http://z)).\n",
     );
     let opts = RenderOpts {
+        graphics: Graphics::None,
         width: 100,
         ..opts_for(Profile::Text)
     };
@@ -284,6 +292,7 @@ fn style_boundaries_do_not_split_words() {
     );
     // подсказка адреса — единственное место слова, где возможен перенос
     let narrow = RenderOpts {
+        graphics: Graphics::None,
         width: 40,
         ..opts_for(Profile::Text)
     };
@@ -304,11 +313,13 @@ fn wrapping_basics() {
 
     // --no-wrap
     let no_wrap = RenderOpts {
+        graphics: Graphics::None,
         profile: Profile::Plain,
         width: 20,
         wrap: false,
         osc8: false,
         math: MathMode::Render,
+        mermaid: MermaidMode::Render,
         scripts: Scripts::Unicode,
     };
     let out = render(&html, &no_wrap);

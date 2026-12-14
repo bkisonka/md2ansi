@@ -264,6 +264,8 @@ enum Tok {
 }
 
 /// Команды с текстовым аргументом: содержимое берётся как есть.
+/// `mathrm`/`mathit`/`mathbf` здесь не место: их аргумент — математика
+/// (`\mathbf{x^2+\alpha}` печатается знаками, а не литералом `x^2+\alpha`)
 const TEXT_CMDS: &[&str] = &[
     "text",
     "textrm",
@@ -277,17 +279,14 @@ const TEXT_CMDS: &[&str] = &[
     "textmd",
     "textsl",
     "mbox",
-    "mathrm",
-    "mathit",
-    "mathbf",
     "mathsf",
     "mathtt",
 ];
 
-/// Команды без показа.
+/// Декларации без показа: пропускается только токен команды — их группа,
+/// если стоит, это обычное содержимое (`\displaystyle{A}=B` печатает `A = B`,
+/// а не съедает группу).
 const SKIP_CMDS: &[&str] = &[
-    "label",
-    "tag",
     "notag",
     "nonumber",
     "allowbreak",
@@ -298,9 +297,6 @@ const SKIP_CMDS: &[&str] = &[
     "limits",
     "nolimits",
     "noindent",
-    "phantom",
-    "hphantom",
-    "vphantom",
     "mathstrut",
     "qedhere",
     "relax",
@@ -312,6 +308,16 @@ const SKIP_CMDS: &[&str] = &[
     "cal",
     "frak",
 ];
+
+/// Команды без показа, у которых есть СВОЯ группа: с токеном уходит и она
+/// (`\label{x}` не оставляет в формуле скобок).
+const SKIP_ARG_CMDS: &[&str] = &["label", "tag", "phantom", "hphantom", "vphantom"];
+
+/// Команды, у которых `*` после имени — часть записи (`\operatorname*`):
+/// у прочих звёздочка — следующий токен (`\alpha*2` даёт `α ∗ 2`)
+fn supports_star(name: &str) -> bool {
+    name == "operatorname" || name == "hspace"
+}
 
 /// Глубина вложенности, после которой группа читается как литерал.
 const MAX_DEPTH: usize = 64;
@@ -374,7 +380,9 @@ fn tokenize(src: &str) -> Toks {
                     while lx.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
                         name.push(lx.next().unwrap());
                     }
-                    if lx.peek() == Some(&'*') {
+                    // звёздочка после имени — только у поддерживающих её
+                    // команд: иначе `\alpha*2` терял `∗`
+                    if lx.peek() == Some(&'*') && supports_star(&name) {
                         lx.next();
                     }
                     if name == "operatorname" {
@@ -383,10 +391,13 @@ fn tokenize(src: &str) -> Toks {
                         tok = Some(Tok::Text(raw_group(&mut lx)));
                     } else if name == "cr" {
                         tok = Some(Tok::NewRow);
-                    } else if SKIP_CMDS.contains(&name.as_str()) {
+                    } else if SKIP_ARG_CMDS.contains(&name.as_str()) {
+                        // своя группа уходит вместе с командой
                         if lx.peek() == Some(&'{') {
                             raw_group(&mut lx);
                         }
+                    } else if SKIP_CMDS.contains(&name.as_str()) {
+                        // декларация: только токен, группа остаётся содержимым
                     } else {
                         tok = Some(Tok::Cmd(name));
                     }
@@ -713,12 +724,14 @@ impl Parser {
                 nodes.push(stop_literal(&t));
                 continue;
             }
-            // {a \over b}: накопленное — числитель, аргумент — знаменатель
+            // {a \over b}: накопленное — числитель, знаменатель — до
+            // ограничителя ТЕКУЩЕЙ группы: `{1 \over x+1}` — дробь 1/(x+1),
+            // а `+1` не остаётся снаружи дроби; `{n \choose k+1}` — C(n, k+1)
             if let Tok::Cmd(name) = t {
                 if matches!(name.as_str(), "over" | "atop" | "choose") {
                     let binom = name == "choose";
                     self.pos += 1;
-                    let den = self.arg();
+                    let den = Node::Row(self.list(stop));
                     let num = Node::Row(std::mem::take(&mut nodes));
                     nodes.push(if binom {
                         Node::Binom(Box::new(num), Box::new(den))
@@ -1093,10 +1106,10 @@ impl Parser {
                 base: Box::new(self.arg()),
             },
             "mathbb" => double_struck(self.arg()),
-            // начертания: в терминале одно — аргумент как есть
-            "mathcal" | "mathscr" | "mathfrak" | "bm" | "boldsymbol" | "pmb" | "mathnormal" => {
-                self.arg()
-            }
+            // начертания: в терминале одно — аргумент как математика
+            // (mathrm/mathit/mathbf переехали сюда из сырого текста)
+            "mathcal" | "mathscr" | "mathfrak" | "bm" | "boldsymbol" | "pmb" | "mathnormal"
+            | "mathrm" | "mathit" | "mathbf" => self.arg(),
             "stackrel" | "overset" | "underset" => {
                 let first = self.arg();
                 let base = self.arg();
@@ -1125,6 +1138,9 @@ impl Parser {
             "eqref" => Node::Text(format!("({})", collect_one(&self.arg())), Ord),
             "not" => negate(self.atom()),
             "substack" => {
+                // grid_with(Stop::EnvBrace) потребляет и закрывающую `}`:
+                // дополнительный eat съедал ВНЕШНЮЮ скобку индекса, и `^{n}`
+                // прилипал к содержимому substack
                 let rows = if self.eat(&Tok::Brace) {
                     self.depth += 1;
                     let rows = if self.depth <= MAX_DEPTH {
@@ -1132,7 +1148,6 @@ impl Parser {
                     } else {
                         Vec::new()
                     };
-                    self.eat(&Tok::EBrace);
                     self.depth -= 1;
                     rows
                 } else {
@@ -3038,5 +3053,17 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dbg_tmp {
+    #[test]
+    fn dbg_tokens() {
+        let t = super::tokenize("a%q\n+b");
+        eprintln!("токены: {:?}", t.items);
+        let out = super::inline("a%q\n+b", super::Scripts::Unicode);
+        eprintln!("рендер: {out:?}");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
     }
 }

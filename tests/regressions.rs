@@ -7,7 +7,8 @@ use std::process::{Command, Stdio};
 
 use md2ansi::ansi::Profile;
 use md2ansi::math::{MathMode, Scripts};
-use md2ansi::render_terminal::{render, RenderOpts};
+use md2ansi::mermaid::MermaidMode;
+use md2ansi::render_terminal::{render, Graphics, RenderOpts};
 use md2ansi::width::str_width;
 use md2ansi::MdParser;
 
@@ -15,11 +16,13 @@ fn render_md(md: &str, profile: Profile, width: usize) -> String {
     render(
         &MdParser::new().parse(md),
         &RenderOpts {
+            graphics: Graphics::None,
             profile,
             width,
             wrap: true,
             osc8: false,
             math: MathMode::Render,
+            mermaid: MermaidMode::Render,
             scripts: Scripts::Unicode,
         },
     )
@@ -29,11 +32,13 @@ fn render_osc8(md: &str, profile: Profile) -> String {
     render(
         &MdParser::new().parse(md),
         &RenderOpts {
+            graphics: Graphics::None,
             profile,
             width: 60,
             wrap: true,
             osc8: true,
             math: MathMode::Render,
+            mermaid: MermaidMode::Render,
             scripts: Scripts::Unicode,
         },
     )
@@ -292,4 +297,178 @@ fn unclosed_fence_reports_its_opener() {
     assert_eq!(issues, vec!["1: Незакрытый блок кода".to_string()]);
     let (issues, _) = lint_and_fix("x\n\n> ```\n> код\n");
     assert_eq!(issues, vec!["3: Незакрытый блок кода".to_string()]);
+}
+
+/* ===== Раздел M: Markdown, HTML, формулы ===== */
+
+fn html_of(md: &str) -> String {
+    MdParser::new().parse(md)
+}
+
+/// M01: соседний текст не вталкивается в незакрытый код/формулу контейнера,
+/// и в теле нет метки ленивой строки (NUL)
+#[test]
+fn m01_lazy_line_stays_out_of_verbatim() {
+    assert_eq!(
+        html_of("> ```\n> foo\nbar\n"),
+        "<blockquote>\n<pre><code>foo\n</code></pre>\n</blockquote>\n<p>bar</p>\n"
+    );
+    assert_eq!(
+        html_of("- $$\n  x\nbar\n"),
+        "<ul>\n<li>\n<pre><code class=\"language-math\">x\n</code></pre>\n</li>\n</ul>\n<p>bar</p>\n"
+    );
+    // в теле нет NUL ни в одном варианте
+    assert!(!html_of("> ```\n> foo\nbar\n").contains('\u{0}'));
+}
+
+/// M02: прерыватель (список) между открывателем и закрывающей `$$` не рвёт
+/// блок; непарный `$$x` соседний абзац не поглощает
+#[test]
+fn m02_display_pair_survives_list_interrupt() {
+    assert_eq!(
+        html_of("$$x\n+ y\n$$\n# More\n"),
+        "<pre><code class=\"language-math\">x\n+ y\n</code></pre>\n<h1>More</h1>\n"
+    );
+    assert_eq!(
+        html_of("\\[x\n- y\n\\]\n# More\n"),
+        "<pre><code class=\"language-math\">x\n- y\n</code></pre>\n<h1>More</h1>\n"
+    );
+    // непарное `$$x` — обычный текст, поглощения нет
+    assert_eq!(html_of("$$x\n\nдальше\n"), "<p>$$x</p>\n<p>дальше</p>\n");
+    // самостоятельные блоки рвут абзац как раньше
+    assert_eq!(
+        html_of("a\n$$x$$\nb\n"),
+        "<p>a</p>\n<pre><code class=\"language-math\">x\n</code></pre>\n<p>b</p>\n"
+    );
+}
+
+/// M03: двузначные номера — один список; разные разделители — разные
+#[test]
+fn m03_two_digit_lists() {
+    assert_eq!(
+        html_of("9. a\n10. b\n11. c\n"),
+        "<ol start=\"9\">\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ol>\n"
+    );
+    assert_eq!(
+        html_of("10. a\n20) b\n"),
+        "<ol start=\"10\">\n<li>a</li>\n</ol>\n<ol start=\"20\">\n<li>b</li>\n</ol>\n"
+    );
+}
+
+/// M04: определение ссылки в пункте списка видно первому проходу и
+/// выигрывает у более позднего верхнеуровневого
+#[test]
+fn m04_link_def_inside_list_item() {
+    assert!(html_of("[x]\n\n- [x]: /ok\n").contains("<a href=\"/ok\">x</a>"));
+    assert!(html_of("- [x]: /one\n\n[x]: /two\n\n[x]\n").contains("<a href=\"/one\">x</a>"));
+}
+
+/// M05: скобка внутри формулы не рвёт метку ссылки
+#[test]
+fn m05_bracket_in_formula_is_link_label() {
+    let html = html_of("[$x\\in(0,1]$](url)\n");
+    assert_eq!(
+        html,
+        "<p><a href=\"url\"><code class=\"language-math\">$x\\in(0,1]$</code></a></p>\n"
+    );
+}
+
+/// M06: экранированная скобка во второй метке; незакрытая вторая метка
+/// откатывается к короткой форме
+#[test]
+fn m06_escaped_bracket_in_reference_label() {
+    assert_eq!(
+        html_of("[a][x\\]y]\n\n[x\\]y]: /ok\n"),
+        "<p><a href=\"/ok\">a</a></p>\n"
+    );
+    assert_eq!(
+        html_of("[x][unclosed\n\n[x]: /ok\n"),
+        "<p><a href=\"/ok\">x</a>[unclosed</p>\n"
+    );
+}
+
+/// M07: alt вложенной картинки не теряет экранированную разметку
+#[test]
+fn m07_nested_image_alt_is_complete() {
+    assert_eq!(
+        html_of("![outer ![a &lt;b&gt;](in)](out)\n"),
+        "<p><img src=\"out\" alt=\"outer a &lt;b&gt;\" /></p>\n"
+    );
+}
+
+/// M08: жёсткий перенос в setext-заголовке сохраняется
+#[test]
+fn m08_setext_keeps_hard_break() {
+    assert_eq!(html_of("a  \nb\n===\n"), "<h1>a<br />\nb</h1>\n");
+    // одиночный пробел — не жёсткий перенос, обычный мягкий
+    assert_eq!(html_of("a \nb\n---\n"), "<h2>a\nb</h2>\n");
+}
+
+/// M09: `\\|` — литеральная черта ячейки без слеша; строка без `|` —
+/// ячейка с дополнением; таблицу рвёт пустая строка
+#[test]
+fn m09_gfm_table_boundaries() {
+    assert_eq!(
+        html_of("A|B\n---|---\n`a\\|b` | 2\nfoo\n"),
+        "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td><code>a|b</code></td>\
+         <td>2</td></tr><tr><td>foo</td><td></td></tr></tbody></table>\n"
+    );
+    assert!(!html_of("| a | b |\n|---|---|\n| 1 | 2 |\n\nпосле\n").contains("<td>после</td>"));
+}
+
+/// M10: зачёркивание парится только сериями одинаковой длины
+#[test]
+fn m10_strikethrough_equal_runs() {
+    assert_eq!(html_of("~a~~\n"), "<p>~a~~</p>\n");
+    assert_eq!(html_of("~~a~\n"), "<p>~~a~</p>\n");
+    assert_eq!(
+        html_of("~a~ и ~~b~~\n"),
+        "<p><del>a</del> и <del>b</del></p>\n"
+    );
+}
+
+/// M11: запрещённые знаки адреса ссылки рвут синтаксис, валидная угловая
+/// форма с пробелом работает
+#[test]
+fn m11_link_destination_rules() {
+    assert_eq!(html_of("[x](foo(a b))\n"), "<p>[x](foo(a b))</p>\n");
+    assert_eq!(html_of("[x](<a<b>)\n"), "<p>[x](&lt;a&lt;b&gt;)</p>\n");
+    assert_eq!(html_of("[x](<a b>)\n"), "<p><a href=\"a%20b\">x</a></p>\n");
+    assert_eq!(
+        html_of("[def]\n\n[def]: foo(a b)\n"),
+        "<p>[def]</p>\n<p>[def]: foo(a b)</p>\n"
+    );
+}
+
+/// M12: полная таблица HTML5; перепутанные знаки исправлены, ложного имени нет
+#[test]
+fn m12_html5_entities() {
+    assert_eq!(
+        html_of("&ImaginaryI; &ExponentialE; &leq; &NotEqual; &checkmark; &NotEqualTilde;\n"),
+        "<p>ⅈ ⅇ ≤ ≠ ✓ ≂̸</p>\n"
+    );
+    assert_eq!(
+        html_of("&ComplexMultiply;\n"),
+        "<p>&amp;ComplexMultiply;</p>\n"
+    );
+}
+
+/// M13: `*` после имени неподдерживающей команды — обычный знак умножения
+#[test]
+fn m13_star_after_command() {
+    let a = render_md("$\\alpha*2$\n", Profile::Text, 60);
+    let b = render_md("$\\alpha *2$\n", Profile::Text, 60);
+    assert_eq!(a, b, "обе записи с alpha одинаковы: {a:?} vs {b:?}");
+    assert!(a.contains('∗'), "{a:?}");
+}
+
+/// M14: декларация не съедает свою группу
+#[test]
+fn m14_displaystyle_keeps_group() {
+    assert_eq!(
+        render_md("$\\displaystyle{A}=B$\n", Profile::Text, 60),
+        "A = B\n"
+    );
+    // команды со своей группой по-прежнему уводят её целиком
+    assert_eq!(render_md("$x\\phantom{y}z$\n", Profile::Text, 60), "xz\n");
 }

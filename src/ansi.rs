@@ -100,6 +100,8 @@ pub struct Style {
     pub underline: bool,
     pub strike: bool,
     pub color: Option<ColorSpec>,
+    /// цвет фона: клетка, залитая цветом
+    pub bg: Option<ColorSpec>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +112,72 @@ pub struct ColorSpec {
     pub c256: u8,
     /// код в 16-палитре (30–37 — обычные, 90–97 — яркие)
     pub c16: u8,
+}
+
+impl ColorSpec {
+    /// цвет по RGB: ближайшие в палитрах 256 и 16 ищутся перебором
+    pub fn from_rgb(rgb: (u8, u8, u8)) -> Self {
+        let base = nearest(rgb, 16);
+        ColorSpec {
+            rgb,
+            c256: nearest(rgb, 256),
+            // обычные — 30–37, яркие — 90–97
+            c16: if base < 8 { 30 + base } else { 82 + base },
+        }
+    }
+}
+
+/// палитра xterm: 16 базовых, куб 6×6×6 и 24 оттенка серого
+fn palette(i: usize) -> (u8, u8, u8) {
+    match i {
+        0..=15 => [
+            (0, 0, 0),
+            (205, 0, 0),
+            (0, 205, 0),
+            (205, 205, 0),
+            (0, 0, 238),
+            (205, 0, 205),
+            (0, 205, 205),
+            (229, 229, 229),
+            (127, 127, 127),
+            (255, 0, 0),
+            (0, 255, 0),
+            (255, 255, 0),
+            (92, 92, 255),
+            (255, 0, 255),
+            (0, 255, 255),
+            (255, 255, 255),
+        ][i],
+        16..=231 => {
+            let mut n = i - 16;
+            let step = |k: usize| [0, 95, 135, 175, 215, 255][k];
+            let b = step(n % 6);
+            n /= 6;
+            let g = step(n % 6);
+            (step(n / 6), g, b)
+        }
+        _ => {
+            let v = 8 + 10 * (i - 232) as u8;
+            (v, v, v)
+        }
+    }
+}
+
+/// индекс ближайшего цвета в первых `n` клетках палитры
+fn nearest(rgb: (u8, u8, u8), n: usize) -> u8 {
+    let d = |c: (u8, u8, u8)| {
+        (rgb.0 as i32 - c.0 as i32).pow(2)
+            + (rgb.1 as i32 - c.1 as i32).pow(2)
+            + (rgb.2 as i32 - c.2 as i32).pow(2)
+    };
+    let mut best = (i32::MAX, 0);
+    for i in 0..n {
+        let dist = d(palette(i));
+        if dist < best.0 {
+            best = (dist, i as u8);
+        }
+    }
+    best.1
 }
 
 pub const RESET: &str = "\x1b[0m";
@@ -141,6 +209,15 @@ pub fn sgr_open(style: &Style, profile: Profile) -> String {
             Profile::TrueColor => parts.push(format!("38;2;{};{};{}", c.rgb.0, c.rgb.1, c.rgb.2)),
             Profile::C256 => parts.push(format!("38;5;{}", c.c256)),
             Profile::C16 => parts.push(c.c16.to_string()),
+            Profile::Text | Profile::Plain => {}
+        }
+    }
+    if let Some(c) = style.bg {
+        match profile {
+            Profile::TrueColor => parts.push(format!("48;2;{};{};{}", c.rgb.0, c.rgb.1, c.rgb.2)),
+            Profile::C256 => parts.push(format!("48;5;{}", c.c256)),
+            // фоновые коды на 10 больше текстовых: 40–47 и 100–107
+            Profile::C16 => parts.push((c.c16 + 10).to_string()),
             Profile::Text | Profile::Plain => {}
         }
     }
@@ -197,6 +274,18 @@ impl Style {
             color: Some(ColorSpec { rgb, c256, c16 }),
             ..Default::default()
         }
+    }
+
+    /// текст цветом RGB
+    pub fn with_color(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.color = Some(ColorSpec::from_rgb((r, g, b)));
+        self
+    }
+
+    /// клетка, залитая цветом RGB
+    pub fn with_bg(mut self, r: u8, g: u8, b: u8) -> Self {
+        self.bg = Some(ColorSpec::from_rgb((r, g, b)));
+        self
     }
 
     pub fn with_bold(mut self) -> Self {

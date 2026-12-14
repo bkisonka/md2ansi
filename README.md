@@ -3,8 +3,10 @@
 md2ansi turns Markdown into text for the terminal: it reads a file or standard
 input, parses the markup, and prints it the way it should look on screen.
 Headings stand out, lists get their markers, tables line up in columns, code is
-highlighted, and LaTeX formulas are drawn with Unicode characters — fractions
-with a bar, roots with an overline, superscripts and subscripts.
+highlighted, LaTeX formulas are drawn with Unicode characters — fractions
+with a bar, roots with an overline, superscripts and subscripts — and block
+diagrams from `mermaid` fences come out as drawings — whatever the
+terminal can do: a sub-pixel image, dots, or line characters.
 
 It is a single executable built from the Rust standard library alone. It needs
 no interpreter, no fonts, and no graphical environment: it works over ssh, in a
@@ -347,6 +349,204 @@ sheet — [formulas.md](formulas.md) (there is also a
 last section of the file is broken on purpose, so that `--lint` and `--fix`
 have something to check.
 
+## Diagrams
+
+A diagram is even harder to read in a terminal than a formula: nodes in
+brackets, edges in dashes. md2ansi draws flowcharts (`flowchart`, `graph`),
+state diagrams (`stateDiagram-v2`), sequence diagrams (`sequenceDiagram`),
+entity-relationship diagrams (`erDiagram`), class diagrams (`classDiagram`),
+mindmaps (`mindmap`), git graphs (`gitGraph`), timelines (`timeline`), user
+journeys (`journey`), Gantt charts (`gantt`), kanban boards (`kanban`),
+packet diagrams (`packet`), quadrant charts (`quadrantChart`), pies (`pie`),
+XY charts (`xychart`), sankeys (`sankey`), radars (`radar-beta`), requirement
+diagrams (`requirementDiagram`), block diagrams (`block-beta`), architecture
+diagrams (`architecture-beta`), C4 (`C4Context` and friends), `info` banners,
+and ZenUML (`zenuml`) from a `mermaid` fence with box-drawing characters —
+like formulas, without an engine and without a single external dependency.
+Whatever does not parse — a broken source, or a construct with no honest
+line drawing — is printed as the source, never as an error. In the source it is written
+like this:
+
+```text
+flowchart TD
+    S([Start]) --> C{OK?}
+    C -->|yes| P[Process]
+    C -->|no| E([Error])
+    P --> D[(Store)]
+```
+
+and in a terminal 40 columns wide it looks like this:
+
+```
+                 ╭─────╮
+                ( Start )
+                 ╰──┬──╯
+                    │
+                    │
+                ╱───▼───╲
+               ╱         ╲
+               <   OK?   >
+               ╲         ╱
+                ╲┬─────┬╱
+                 │ yes │ no
+                 │     ╰───╮
+                 │         │
+        ┌────────▼┐     ╭──▼──╮
+        │ Process │    ( Error )
+        └────┬────┘     ╰─────╯
+             │
+             │
+          ╭──▼──╮
+         ╭┘     └╮
+         │ Store │
+         ╰┐     ┌╯
+          ╰─────╯
+```
+
+The shape of a node follows its brackets: `[…]` is a rectangle, `(…)` is
+rounded, `([…])` is a stadium, `[[…]]` is a subroutine with double sides,
+`[(…)]` is a cylinder, `((…))` is a circle, `{…}` is a diamond for a
+decision, and `{{…}}` is a hexagon. A label may run over several lines
+(`<br>`), and a long one is wrapped. An edge is `-->`, `---`, `-.->`, or
+`==>`; `--o`, `--x`, `<-->`, `o--o`, and `x--x` put a circle or a cross on
+an end; its label is written as `-->|text|` or `-- text -->`. A `subgraph`
+becomes a titled frame around its nodes.
+
+The picture is laid out from scratch for the given width and centered as a
+whole, like a formula. The direction comes from the source (`TD`, `BT`,
+`LR`, `RL`); if the picture does not fit, the diagram is turned — top-down
+becomes left-to-right — and if it does not fit either, the source is printed
+as a code block. The same happens when the diagram cannot be drawn: the
+source is broken (which is normal in the editor while you type), or the
+structure has no line drawing yet — nested subgraphs, an edge to a subgraph
+as a whole, or a loop from a node to itself. A picture is never cut at the
+edge. What has no counterpart in a line drawing is skipped: `classDef`,
+`style`, `click`, and themes; and the parallelogram `[/…/]` and the
+trapezoid `[\…\]` are drawn as rectangles.
+
+A state diagram is the same graph family: states as nodes, transitions as
+labeled `-->` edges, composites (`state X { … }`) as titled frames, `[*]` as
+start/stop dots, `<<choice>>` as a diamond, `<<fork>>`/`<<join>>` as bars.
+Notes and `classDef`/`class`/`style` are skipped; concurrent sections (`--`)
+and nested composites fall back to the source. An edge to a composite as a
+whole arrives at its first state.
+
+ER and class diagrams are the same graph family: text boxes (attributes and
+members as label lines) joined by edges. In ER, cardinality is written as
+text near each edge end (`1`, `0..1`, `0..*`, `1..*`); an identifying
+relationship is solid, a non-identifying one (`..`) is dashed; an attribute
+block `NAME { … }` becomes label lines with `PK`/`FK`/`UK` keys in
+parentheses; a `subgraph` becomes a frame. In class diagrams, inheritance
+`<|--` is a `△` triangle at the parent, composition `*--` a filled `◆`
+diamond, aggregation `o--` an open `◇`, association `-->` an arrow,
+dependency `..>` a dashed arrow; members are label lines with visibility
+marks (`+ - # ~`), an `<<abstract>>` annotation is the first line, generics
+`Name~T~` stay in the name, `"1"`/`"*"` cardinalities are text at the ends,
+and a `namespace` is a frame. Notes and styling are skipped; unclosed
+blocks and junk fall back to the source.
+
+A mindmap is drawn as a tree listing, like `tree` output: `│ ├ └` guides
+and node text with its shape brackets — `[…]` square, `(…)` rounded,
+`((…))` circle, `))…((` bang, `)…(` cloud, `{{…}}` hexagon; nesting is set
+by indentation from the root, icons and classes are skipped, a skipped
+level falls back to the source.
+
+A git graph: branches as horizontal lanes with names at their start,
+commits as dots in order (`●`; `type: REVERSE` is open `○`, `HIGHLIGHT` is
+double `◎`), the commit id above the dot, the tag below it; `branch` splits
+a lane off with a vertical drop, `merge` brings an arc from the branch into
+the merge dot. `cherry-pick` and `order:` are unsupported — source.
+
+A timeline runs a vertical axis: the period on the left (a dot on the
+axis), events on the right; `title` and `section` are bold headers. The
+`TD:`/`LR:` direction is accepted, but the axis is always vertical.
+
+A user journey is a list: sections in bold, each task with its score as
+dots (`●●●●○`) and the actors in parentheses.
+
+A Gantt chart: task bars on a time scale. Dates are `YYYY-MM-DD` only (own
+calendar math, no crates); durations are `Nd`/`Nw` (decimals allowed); the
+`done`/`crit` tags change the fill (`▒`/`▓`), `milestone` is drawn as a `◆`
+diamond; a task starts by default where the previous one ended, `after id`
+means the end of the listed ids. `excludes` (weekends) is unsupported — bars
+are continuous.
+
+Kanban: columns in bold, cards listed; `@{ … }` metadata is read: priority
+in parentheses (only known values), ticket as `#number`, assignee as `@name`.
+
+A quadrant chart: a field with axes and dotted mid-lines, `●` points with
+names in their quarters, quadrant labels in the corners; point styles and
+`classDef` are skipped.
+
+A pie: slices as bars on a shared scale with percentages and values; the
+label is quoted and the value must be positive.
+
+An XY chart: a field with axes — `█` columns and `●` line points across the
+X categories; a Y range is required (`min --> max`) — the terminal does not
+guess the scale; a numeric X axis yields numbered columns. Values outside
+the range are clamped to the edges.
+
+A sankey: flows listed as `source ─▶ target` with a bar proportional to the
+weight. The CSV format allows quoted labels (commas inside are fine).
+
+A radar is a table: axes as rows, curves as columns with a value and a `█░`
+bar; labeled axes (`axis food[Food]`), the `curve a{4, 3}` form and
+`curve c{axis: value}` are read, `max` sets the bar scale.
+
+A requirement diagram is the same graph family: requirements and elements as
+nodes with their fields in the label (`id`, `text`, `risk`, …), links as
+edges typed `contains`, `satisfies`, … with the arrow at the requirement;
+`direction` turns the layout.
+
+A block diagram (`block-beta`) is a graph too: blocks with shapes by their
+brackets (`[…]`, `(…)`, `((…))`, `{{…}}`, `[[…]]`, `[(…)]`, `([…])`), a bare
+name becomes a rectangle titled by it, a nested `block:ID` becomes a frame.
+The `columns` grid, `:N` spans, `space` gaps, arrow-blocks `id<[…]>`, and
+styles are skipped: the layout is the engine's job, not the author's grid.
+Links are `A --> B` and `A --- B`, a label is `A -- "text" --> B`, and the
+invisible `~~~` is not drawn.
+
+An architecture diagram (`architecture-beta`): services and `junction` (a
+dot) as nodes, `group` as a frame, connections `a:T -- B:b` and `<-->` as
+edges. The sides (`T`/`B`/`L`/`R`) and `logos:…` icons are skipped; a nested
+group falls back to the source.
+
+C4 (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`):
+people as stadiums, databases and queues as cylinders, systems and
+containers as rectangles with the name and description in the label;
+boundaries (`*_Boundary`, `Deployment_Node`) as frames, `Rel`/`BiRel`/
+`Rel_Back` with direction suffixes (`Rel_U` and friends) as edges. `title`,
+`SHOW_LEGEND()`, and `UPDATE_*` are skipped, `LAYOUT_LEFT_RIGHT` turns the
+layout, and numbered dynamic links `1. Rel(…)` are supported.
+
+An `info` banner is a frame with centered text; the closing `showInfo` is
+required, and the text is everything between.
+
+ZenUML — the core of the syntax: participant declarations (`Alice`, possibly
+comma-separated) and messages `A->B: text`, `A->>B: text`, `A>>B: text` are
+drawn as a sequence diagram. Control flow (`if`, `for`, `try`, `par`),
+`return`, and object creation fall back to the source: there is no honest
+line drawing for them.
+
+A sequence diagram gets its own layout: participants in columns with
+lifelines (repeated at the bottom, like mermaid), messages as rows of arrows
+`->>`, `-->>`, `->`, `-->`, `-x`, `<<->>` with a label above each, `+`/`-`
+activation bars, `autonumber`, `Note left of/right of/over` boxes, and
+`loop`, `alt` with `else`, `opt`, `par` with `and`, `critical` with
+`option`, `break`, and `rect` as titled frames with section marks. The open
+arrow `-)` is drawn as a plain arrow; `box` and `destroy` are skipped. If it
+does not fit the width, the source is printed — there is nowhere to turn
+columns.
+
+Frames and lines are dimmed and edge labels are italic, so a diagram reads
+even where there is no color.
+
+### Source: `--mermaid=source`
+
+The `--mermaid=source` flag prints every `mermaid` fence as an ordinary code
+block — for when the source has to be carried from the document into
+mermaid.
+
 ## Editor: `--tui`
 
 The `--tui` flag opens an editor with a live preview: the text with line
@@ -365,6 +565,7 @@ with code 1 — pipelines have the regular render modes.
 
 | Keys | Action |
 |---|---|
+| `F3` | search: a field in the status line; matches are highlighted with reverse video, the one under the cursor in bold reverse. `Enter` and `F3` go to the next match after the cursor (wrapping around), the counter shows “k of m”; `Esc` closes the field and clears the query together with the highlighting, the cursor stays on the match. Case-insensitive |
 | `F5` or `Ctrl+R` | switch between editing and viewing: in editing the window is split, in viewing the render takes the full width |
 | typing | editing; the encoding is UTF-8, `Tab` inserts four spaces |
 | arrows, `Home`, `End`, `PgUp`, `PgDn` while editing | navigation by screen lines: long lines are wrapped, and the cursor moves over what is visible |
@@ -373,12 +574,26 @@ with code 1 — pipelines have the regular render modes.
 | `Ctrl+Q` | quit; with unsaved changes it warns and quits on the second press |
 | `Ctrl+O` | file tree from the directory of the open file, filtered by `.md`; type to narrow the filter — the first typed character replaces the suggested `.md`; `Enter` opens or expands, the left and right arrows collapse and expand, `..` goes one level up |
 | `Ctrl+L` | re-read the terminal size |
+| left click | in the editing pane: the cursor goes to the clicked cell; to the right of the text — to the end of the screen line, below the text — to the end of the text; on a line number — to the start of that screen line |
+| wheel | scrolls the pane under the pointer, three lines per notch: the text or the render; in viewing, the render |
+
+The editor takes the mouse for itself, so dragging no longer selects text
+for the terminal. To select as before, hold the key under which the terminal
+keeps the mouse to itself: `Shift` in most terminals (xterm, kitty), `Fn` in
+Terminal.app, `Option` in iTerm2. The `--no-mouse` flag leaves the mouse to
+the terminal altogether: clicks and the wheel do nothing in the editor.
+
+The wheel scrolls what is under the pointer. Over the text, the window moves
+and the cursor stays where it was; as soon as the cursor moves or a character
+is typed, the window returns to it. Over the render, the render moves and
+stops following the cursor until the cursor leaves its line.
 
 A window resize is caught on its own: the redraw happens without a key press.
 The minimum size is 6 rows by 20 columns; in a smaller window the launch is
 refused, but an editor that is already open does not lose the buffer and keeps
-working at the minimum size. `Esc` has no action of its own (quit is `Ctrl+Q`)
-and inserts nothing into the text. Files with CRLF line endings are opened and
+working at the minimum size. `Esc` has no action of its own (quit is
+`Ctrl+Q`), it only closes the search field, and inserts nothing into the
+text. Files with CRLF line endings are opened and
 saved with the same endings.
 
 Lines longer than the editing pane are wrapped at word boundaries, with no
@@ -389,8 +604,8 @@ control characters are shown as notations. The status line is never wider than
 the terminal: otherwise the terminal would wrap it and scroll the screen, and
 the top line of the document would be lost.
 
-The `--math` and `--ascii-indices` flags apply to the preview too, so the
-editor can be tuned to your font and habits.
+The `--math`, `--mermaid`, and `--ascii-indices` flags apply to the preview
+too, so the editor can be tuned to your font and habits.
 
 The preview is recomputed once per input batch: while a key is held down,
 several characters arrive in one read, and the frame is drawn after they have
@@ -515,6 +730,8 @@ preserved: the edits are made inside the line content, so CRLF stays CRLF.
 | `--no-wrap` | do not wrap lines; hard `<br>` breaks work |
 | `--color MODE` | `auto`, `always`, `never`, `text`, `truecolor`, `256`, `16` |
 | `--math MODE` | `render` (default) draws formulas, `source` prints LaTeX as is |
+| `--mermaid MODE` | `render` (default) draws diagrams in `mermaid` fences, `source` prints them as code |
+| `--graphics MODE` | `auto` (default) turns on images where the terminal speaks an image protocol (kitty, iTerm2, …), `none` — dots and lines |
 | `--ascii-indices` | superscripts and subscripts always as `x^2`, `y_1` |
 | `--osc8` | OSC 8 hyperlinks instead of the address hint; has no effect with `--color=text` |
 | `--mc` | output for the built-in mc viewer: same as `--color=text`, width no greater than the terminal |
@@ -523,15 +740,18 @@ preserved: the edits are made inside the line content, so CRLF stays CRLF.
 | `--fix` | corrected markup to standard output |
 | `--write` | together with `--fix`: write the fixes to the files |
 | `--tui [FILE]` | editor with live preview |
+| `--no-mouse` | with `--tui`: do not take the mouse; clicks and the wheel do nothing in the editor, and dragging selects text as usual |
 | `-h`, `--help` | brief help |
 | `-V`, `--version` | version |
 
 Flags can also be written with an equals sign: `--color=256`, `--width=100`,
-`--math=source`. An unknown flag is a usage error, single-dash ones included: a
-file whose name starts with a dash is given as `./-file`. A dash instead of a
-file name means standard input. `--write` without `--fix`, `--fix` together
-with `--lint`, and `--tui` together with `--fix`, `--write`, `--lint`, or
-`--html` are incompatible combinations, and they are reported at once.
+`--math=source`, `--mermaid=source`. An unknown flag — or an unknown value of
+`--color`, `--math`, or `--mermaid` — is a usage error, single-dash ones
+included: a file whose name starts with a dash is given as `./-file`. A dash instead of a
+file name means standard input. `--write` without `--fix`, `--no-mouse`
+without `--tui`, `--fix` together with `--lint`, and `--tui` together with
+`--fix`, `--write`, `--lint`, or `--html` are incompatible combinations, and
+they are reported at once.
 
 ## Environment
 
@@ -557,7 +777,9 @@ editor: two passes (link definitions are collected first, then the output is
 built), line-by-line block processing, a delimiter stack for emphasis, and
 flanking by Unicode categories. The rendering of formulas lives in a separate
 module: its input is the formula text, its output is terminal lines, and the
-parser knows nothing about the picture.
+parser knows nothing about the picture. Diagrams are arranged the same way:
+the `mermaid` module gets the text of the fence and returns lines or nothing,
+and for the parser the fence is an ordinary code block.
 
 There are no external dependencies at all, and that is not an end in itself:
 the built binary is carried over with a single copy and needs neither an
@@ -587,17 +809,24 @@ out verbatim in source mode and leave no traces of LaTeX in the drawn form.
 Separately, it is checked that all 652 examples of the specification are parsed
 and drawn without panics, and that the drawn formulas fit the width.
 
+Diagrams are checked by golden pictures: every node shape, every direction,
+a merge, a loop, and a subgraph frame have a picture pinned line by line. On
+random sources the layout must not panic; a drawn picture must fit the width
+and have no dangling line ends; whatever is not drawn must come out as the
+source.
+
 End-to-end checks live in `dev/`: the editor and the mc integration are run in
 a real pseudo-terminal, and the screen is compared line by line, not by
-substrings of the stream. A fresh build that is not installed can be checked
-like this:
+substrings of the stream. The mouse is fed with the reports a terminal sends,
+in both formats. A fresh build that is not installed can be checked like this:
 
 ```sh
 MD2ANSI_BIN=target/release/md2ansi python3 -I dev/tui-e2e.py
 MD2ANSI_BIN=target/release/md2ansi python3 -I dev/non-tty-e2e.py
 ```
 
-Performance is checked by a benchmark that keeps an eye on its own budget:
+Performance is checked by a benchmark that keeps an eye on its own budget;
+among its documents is a megabyte with seven thousand diagrams:
 
 ```sh
 cargo test --release --test bench_big -- --ignored --nocapture --test-threads=1

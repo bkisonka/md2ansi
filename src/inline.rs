@@ -262,17 +262,17 @@ impl<'a> DollarLint<'a> {
         self.record(span, at, false);
     }
 
-    /// Код-спан `span`, пересекающий строки: запись та же, что у формулы, но в
-    /// свой список — кавычки такого спана законны, и линтер их не считает.
-    /// Спан внутри одной строки сбалансирован сам по себе: записи не нужны.
+    /// Код-спан `span`: запись та же, что у формулы, но в свой список —
+    /// кавычки спана законны, и линтер их не считает. Однострочные тоже
+    /// записываются: их кавычки (в том числе одиночная внутри парных серий)
+    /// не должны добираться автофиксом, а содержимое — проверяться линтером.
     fn closed_code(&self, span: &str, at: usize) {
-        if span.contains('\n') {
-            self.record(span, at, true);
-        }
+        self.record(span, at, true);
     }
 
     /// Строки дословной зоны `span` с позиции `at` — в маску: сколько кавычек
-    /// занято на каждой строке и кончается ли на ней строка.
+    /// занято на каждой строке, кончается ли на ней строка и какой фрагмент
+    /// строки занят (по нему линтер и автофикс получают диапазон байтов).
     fn record(&self, span: &str, at: usize, code: bool) {
         let Some(mask) = self.mask else {
             return;
@@ -287,6 +287,7 @@ impl<'a> DollarLint<'a> {
                     ticks: piece.matches('`').count(),
                     ticks_plain: strip_escape_pairs(piece).matches('`').count(),
                     open_end: k + 1 < lines,
+                    text: piece.to_string(),
                 };
                 if code {
                     mask.inline_code.push(entry);
@@ -311,6 +312,21 @@ fn is_display(span: &str) -> bool {
 /// два байта).
 fn display_body(span: &str) -> &str {
     &span[2..span.len() - 2]
+}
+
+/// Закрыта ли выключная пара в тексте `raw`: последняя выключная зона
+/// заканчивается ровно в конце текста. Блочный сканер спрашивает её,
+/// решая, рвать ли абзац прерывателем внутри пары `$$…`
+pub fn display_pair_closed(raw: &str, refs: &Refs) -> bool {
+    let mut raw = raw.to_string();
+    trim_trailing_sp(&mut raw);
+    let spans = RefCell::new(Vec::new());
+    scan_nodes(&raw, refs, 0, Some(DollarLint::display_only(&raw, &spans)));
+    let closed = spans
+        .borrow()
+        .last()
+        .is_some_and(|&(_, end)| end == raw.len());
+    closed
 }
 
 /// Закрывает ли одинокая строка `closer` (`$$`) выключную пару, открытую
@@ -644,12 +660,19 @@ fn resolve_delims(nodes: &mut Vec<Node>) {
                 }
                 if let Node::Delim {
                     ch: o_ch,
+                    n: o_n,
                     orig: o_orig,
                     cc: o_cc,
                     ..
                 } = &nodes[cand]
                 {
                     if *o_ch != n_ch {
+                        continue;
+                    }
+                    // зачёркивание парится только сериями одинаковой длины
+                    // 1 или 2: «~a~~» и «~~a~» остаются текстом. Правила
+                    // `*` и `_` это не задевает
+                    if n_ch == '~' && (*o_n != n_n || n_n > 2) {
                         continue;
                     }
                     // правило «кратно 3» действует, только если один из
@@ -837,6 +860,24 @@ fn math_span(raw: &str, i: usize, n: usize) -> Span {
 /// значит формула не закрыта; следующий открывающий стоит в ней или позже,
 /// прогоны не перекрываются, и разбор линеен. Незакрытая `\(` — просто
 /// экранированная скобка: линтер молчит, иначе ругался бы на `\[не ссылка](/адрес)`.
+/// Первый неэкранированный `]` в строке (для метки полной ссылки): пары
+/// `\X` пропускаются целиком. None — метка синтаксически не закрыта
+fn label_close(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut j = 0;
+    while j < b.len() {
+        if b[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b[j] == b']' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 fn bracket_span(b: &[u8], i: usize) -> Option<usize> {
     let close = match b.get(i + 1)? {
         b'(' => {
@@ -884,7 +925,9 @@ fn bracket_span(b: &[u8], i: usize) -> Option<usize> {
 
 /// Мягкий перенос строки внутри формулы — пробел, как у текста абзаца:
 /// пробелы по краям строки убираются. Иное содержимое не трогается.
-fn softbreaks_to_spaces(s: &str) -> String {
+/// Только для ПОКАЗА исходника: лексер рисования обязан видеть физические
+/// границы строк ДО удаления комментария — иначе «$a%q\n+b$» терял «+b»
+pub(crate) fn softbreaks_to_spaces(s: &str) -> String {
     if !s.contains('\n') {
         return s.to_string();
     }
@@ -912,10 +955,9 @@ fn softbreaks_to_spaces(s: &str) -> String {
 /// Узел формулы: разметка целиком, с разделителями; в HTML — код с языком
 /// math (та же роль, что у забора ```math), без обработки содержимого.
 fn math_html(span: &str) -> String {
-    format!(
-        "<code class=\"language-math\">{}</code>",
-        esc(&softbreaks_to_spaces(span))
-    )
+    // перенос строки сохраняется: комментарий «%» в лексере рисования ест
+    // до конца ФИЗИЧЕСКОЙ строки; пробелом его заменит показ исходника
+    format!("<code class=\"language-math\">{}</code>", esc(span))
 }
 
 /* ===== Код-спаны и автоссылки ===== */
@@ -1070,6 +1112,20 @@ fn parse_link_at(
                 continue;
             }
         }
+        // формула — успешно разобранная зона съедается целиком: скобки
+        // внутри неё глубину метки ссылки не меняют
+        if b[j] == b'$' {
+            let mut n = 0;
+            while b.get(j + n) == Some(&b'$') {
+                n += 1;
+            }
+            if let Span::Closed(end) = math_span(raw, j, n) {
+                j = end;
+            } else {
+                j += n;
+            }
+            continue;
+        }
         if b[j] == b'[' {
             depth_br += 1;
         } else if b[j] == b']' {
@@ -1093,67 +1149,10 @@ fn parse_link_at(
         while matches!(b.get(k), Some(b' ' | b'\t' | b'\n')) {
             k += 1;
         }
-        let mut d = String::new();
-        if b.get(k) == Some(&b'<') {
-            // угловой адрес: закрывается '>' с учётом экранирования, без переносов
-            let mut close = None;
-            let mut j = k + 1;
-            while j < b.len() {
-                if b[j] == b'\n' {
-                    return None;
-                }
-                if b[j] == b'\\' {
-                    j += 2;
-                    continue;
-                }
-                if b[j] == b'>' {
-                    close = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            let close = close?;
-            d = raw[k + 1..close].to_string();
-            k = close + 1;
-        } else {
-            // голый адрес со сбалансированными скобками
-            let mut bal = 0i64;
-            while k < b.len() {
-                let ch = b[k];
-                if ch == b'\\' && k + 1 < b.len() {
-                    // экранирование переносится целиком (символ после слэша)
-                    d.push('\\');
-                    let next = raw[k + 1..].chars().next().unwrap();
-                    d.push(next);
-                    k += 1 + next.len_utf8();
-                    continue;
-                }
-                if crate::util::is_ascii_ws(ch as char) && bal == 0 {
-                    break;
-                }
-                if ch == b'(' {
-                    bal += 1;
-                    d.push('(');
-                    k += 1;
-                    continue;
-                }
-                if ch == b')' {
-                    if bal == 0 {
-                        break;
-                    }
-                    bal -= 1;
-                    d.push(')');
-                    k += 1;
-                    continue;
-                }
-                let ch_len = raw[k..].chars().next().map(char::len_utf8).unwrap_or(1);
-                d.push_str(&raw[k..k + ch_len]);
-                k += ch_len;
-            }
-            if bal != 0 {
-                return None; // незакрытые скобки в адресе
-            }
-        }
+        // адрес — общий сканер с определениями ссылок: угловая форма без
+        // неэкранированных `<`, голая не терпит пробелов даже в скобках
+        let (d, next, _angle) = crate::blocks::scan_link_dest(raw, k)?;
+        k = next;
         while matches!(b.get(k), Some(b' ' | b'\t' | b'\n')) {
             k += 1;
         }
@@ -1217,21 +1216,35 @@ fn parse_link_at(
             end = k + 1;
         }
     } else if b.get(k) == Some(&b'[') {
-        // полная ссылка [текст][id]
-        let close = raw[k + 1..].find(']').map(|r| r + k + 1)?;
-        let id_raw = &raw[k + 1..close];
-        // идентификатор метки не содержит неэкранированных скобок; текст — может
-        if contains_unescaped_bracket(id_raw) {
-            return None;
+        // полная ссылка [текст][id]; метка — с экранированием, как в определениях
+        match label_close(&raw[k + 1..]).map(|r| r + k + 1) {
+            Some(close) => {
+                let id_raw = &raw[k + 1..close];
+                // идентификатор метки не содержит неэкранированных скобок; текст — может
+                if contains_unescaped_bracket(id_raw) {
+                    return None;
+                }
+                let mut id = normalize_label(id_raw);
+                if id.is_empty() {
+                    id = normalize_label(label);
+                }
+                end = close + 1;
+                let def = refs.map.get(&id)?;
+                dest = Some(def.url.clone());
+                title = def.title.clone();
+            }
+            None => {
+                // вторая метка синтаксически не закрыта: короткая форма по
+                // метке, не поглощая остаток строки
+                if contains_unescaped_bracket(label) {
+                    return None;
+                }
+                let def = refs.map.get(&normalize_label(label))?;
+                dest = Some(def.url.clone());
+                title = def.title.clone();
+                end = label_end + 1;
+            }
         }
-        let mut id = normalize_label(id_raw);
-        if id.is_empty() {
-            id = normalize_label(label);
-        }
-        end = close + 1;
-        let def = refs.map.get(&id)?;
-        dest = Some(def.url.clone());
-        title = def.title.clone();
     } else {
         // короткая форма: метка сама является идентификатором
         if contains_unescaped_bracket(label) {
@@ -1305,7 +1318,11 @@ fn inline_text(raw: &str, refs: &Refs, depth: usize, lint: Option<DollarLint<'_>
                             }
                             None => "",
                         };
-                        with_alt.push_str(&decode_entities(alt));
+                        // вложенный alt остаётся экранированным: расшифровка
+                        // одна, в общем конце. Раньше раннее декодирование
+                        // превращало &lt;b&gt; в <b>, и снятие тегов его
+                        // съедало — часть alt картинки терялась
+                        with_alt.push_str(alt);
                         i += gt + 1;
                         continue;
                     }
@@ -1469,18 +1486,20 @@ mod tests {
 
     #[test]
     fn softbreak_inside_math_is_a_space() {
-        // мягкий перенос внутри формулы — пробел, как у текста абзаца;
-        // пробелы по краям строк убираются, остальное содержимое дословно
-        assert_eq!(r("$a +\nb$"), m("$a + b$"));
+        // физический перенос сохраняется в исходнике формулы ДО рисования:
+        // лексер удаляет «%»-комментарий только до конца СВОЕЙ строки
+        // ($a%q\n+b$ — «a + b», а не «a»). Пробелом перенос заменяют
+        // потребители показа (--math=source), не парсер
+        assert_eq!(r("$a +\nb$"), m("$a +\nb$"));
         assert_eq!(
             r("$a +  \nb$"),
-            m("$a + b$"),
-            "жёсткий перенос — тот же пробел"
+            m("$a +  \nb$"),
+            "хвостовые пробелы строки формулы — её содержимое"
         );
         assert_eq!(
             r("$a  +  \n\t b$"),
-            m("$a  + b$"),
-            "внутри строки пробелы сохраняются, по краям строк убираются все"
+            m("$a  +  \n\t b$"),
+            "внутри строки пробелы сохраняются дословно"
         );
     }
 
@@ -1569,8 +1588,8 @@ mod tests {
             format!("до {} после", m("$$ E = mc^2 $$"))
         );
         assert_eq!(r("$$a $$"), m("$$a $$"));
-        // перенос строки внутри — пробел, как у любой формулы
-        assert_eq!(r("$$\na\n$$"), m("$$ a $$"));
+        // перенос строки внутри сохраняется дословно (см. softbreak выше)
+        assert_eq!(r("$$\na\n$$"), m("$$\na\n$$"));
         // одни пробелы внутри — не формула и не оборванная: обе серии — текст,
         // линтер молчит (как у `\[ \]`)
         assert_eq!(r("a $$ $$ b"), "a $$ $$ b");
@@ -1609,9 +1628,9 @@ mod tests {
         );
         // таб в паре `\X` — то же самое
         assert_eq!(r("$a\\\t$"), m("$a\\\t$"));
-        // перевод строки в паре: формула `$a\⏎$` закрывается на следующей строке,
-        // мягкий перенос внутри формулы становится пробелом
-        assert_eq!(r("$a\\\n$"), m("$a\\ $"));
+        // перевод строки в паре: формула `$a\⏎$` закрывается на следующей
+        // строке; перенос сохраняется — его заменит показ исходника
+        assert_eq!(r("$a\\\n$"), m("$a\\\n$"));
         assert_eq!(r(r"$a\ $2"), "$a\\ $2", "цифра после закрывающего — отказ");
         // настоящий пробел перед закрывающим — по-прежнему отказ
         assert_eq!(r(r"$a \ $"), m("$a \\ $"), "пробел и до пары тоже допустим");
@@ -1676,7 +1695,7 @@ mod tests {
             m("\\(\\alpha *a* $x$ &lt;b&gt;\\)")
         );
         // перенос строки внутри — как у долларов
-        assert_eq!(r("\\(a +\nb\\)"), m("\\(a + b\\)"));
+        assert_eq!(r("\\(a +\nb\\)"), m("\\(a +\nb\\)"), "перенос — дословно");
         // за открывающей — команда с обратным слешем, скобки группы
         assert_eq!(r("\\(\\{1, 2\\}\\)"), m("\\(\\{1, 2\\}\\)"));
         // перед закрывающей пробел допустим, за ней — цифра: цены ни при чём
@@ -1698,7 +1717,7 @@ mod tests {
         assert_eq!(r("\\(\nx\\)"), "(\nx)");
         // а `\[` — с пробелами внутри
         assert_eq!(r("a \\[ x \\] b"), format!("a {} b", m("\\[ x \\]")));
-        assert_eq!(r("\\[\nx\n\\]"), m("\\[ x \\]"));
+        assert_eq!(r("\\[\nx\n\\]"), m("\\[\nx\n\\]"));
         // пустое содержимое, одни пробелы и конец текста
         assert_eq!(r("\\(\\)"), "()");
         assert_eq!(r("\\[\\]"), "[]");

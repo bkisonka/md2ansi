@@ -4,3 +4,6 @@ target/
 
 # внутренние рабочие файлы — не для публичной витрины
 .zclone/
+.zcode/
+AUDIT.ru.md
+BRIEF.md

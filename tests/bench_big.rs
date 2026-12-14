@@ -18,7 +18,8 @@ use md2ansi::ansi::Profile;
 use md2ansi::editor::Editor;
 use md2ansi::lint::lint;
 use md2ansi::math::{MathMode, Scripts};
-use md2ansi::render_terminal::{render, RenderOpts};
+use md2ansi::mermaid::MermaidMode;
+use md2ansi::render_terminal::{render, Graphics, RenderOpts};
 use md2ansi::MdParser;
 
 /// ширина панели превью, как в --tui на терминале 120 колонок
@@ -35,11 +36,13 @@ fn ms(d: std::time::Duration) -> f64 {
 
 fn opts(profile: Profile) -> RenderOpts {
     RenderOpts {
+        graphics: Graphics::None,
         profile,
         width: PREVIEW_WIDTH,
         wrap: true,
         osc8: false,
         math: MathMode::Render,
+        mermaid: MermaidMode::Render,
         scripts: Scripts::Unicode,
     }
 }
@@ -117,6 +120,46 @@ fn math_doc(target: usize) -> String {
         );
         out.push_str("\\[\n\\frac{a + b}{c}\n\\]\n\n");
         out.push_str(&format!("{}\n\n", "\\(a ".repeat(20)));
+    }
+    out
+}
+
+/// Документ, забитый диаграммами mermaid: на каждые полкилобайта — две
+/// блок-схемы (развилка с циклом и подписями, ромб), попадаются не
+/// разобравшиеся и другого типа — они выходят исходником, но тоже
+/// разбираются заново на каждой правке.
+fn mermaid_doc(target: usize) -> String {
+    let mut out = String::with_capacity(target + 4096);
+    let mut i = 0usize;
+    while out.len() < target {
+        i += 1;
+        out.push_str("Абзац с **жирным** и `кодом` до диаграммы.\n\n");
+        out.push_str(concat!(
+            "```mermaid\n",
+            "flowchart TD\n",
+            "    S([Start]) --> C{OK?}\n",
+            "    C -->|yes| P[Process]\n",
+            "    C -->|no| E([Error])\n",
+            "    P --> D[(Store)]\n",
+            "    E -.-> S\n",
+            "```\n\n",
+        ));
+        out.push_str(concat!(
+            "```mermaid\n",
+            "graph LR\n",
+            "  A --> B --> C\n",
+            "  A --> C\n",
+            "  B --> D\n",
+            "  C --> D\n",
+            "```\n\n",
+        ));
+        if i % 4 == 0 {
+            out.push_str("```mermaid\nflowchart TD\n  A[Start\n```\n\n");
+        }
+        if i % 7 == 0 {
+            out.push_str("```mermaid\nsequenceDiagram\n  A->>B: hi\n```\n\n");
+        }
+        out.push_str(&format!("Абзац {i} после диаграммы.\n\n"));
     }
     out
 }
@@ -271,6 +314,51 @@ fn bench_math_heavy_1mb() {
         doc.len() as f64 / 1e6,
         doc.lines().count(),
         PREVIEW_WIDTH
+    );
+    let mut parse_ms = 0.0;
+    for profile in [Profile::Plain, Profile::C256] {
+        let (frame, s) = measure(&doc, &parser, profile);
+        if profile == Profile::C256 {
+            parse_ms = s.parse_ms;
+        }
+        println!(
+            "{:?}: нажатие → кадр (медиана из {}, вставка в начало): {:.1} мс",
+            profile, RUNS, frame
+        );
+        println!(
+            "    из них: буфер → текст {:.1} мс, parse {:.1} мс, lint {:.1} мс ({} находок), \
+             render {:.1} мс, нарезка строк {:.1} мс ({} строк)",
+            s.text_ms, s.parse_ms, s.lint_ms, s.issues, s.render_ms, s.split_ms, s.lines
+        );
+        assert!(
+            frame <= FRAME_BUDGET_MS,
+            "{:?}: нажатие → кадр {:.1} мс — бюджет {} мс; сначала профиль, потом оптимизация",
+            profile,
+            frame,
+            FRAME_BUDGET_MS
+        );
+    }
+    assert!(
+        parse_ms <= PARSE_BUDGET_MS,
+        "parse {:.1} мс — бюджет {} мс",
+        parse_ms,
+        PARSE_BUDGET_MS
+    );
+}
+
+/// Тот же путь на 1 МБ, забитом диаграммами: бюджет прежний.
+#[test]
+#[ignore]
+fn bench_mermaid_heavy_1mb() {
+    let doc = mermaid_doc(1_000_000);
+    let parser = MdParser::new();
+    // прогрев (страницы памяти, ветви)
+    let _ = parser.parse_with_mask(&doc);
+    println!(
+        "документ с диаграммами: {:.2} МБ, {} строк исходника, {} заборов mermaid",
+        doc.len() as f64 / 1e6,
+        doc.lines().count(),
+        doc.matches("```mermaid").count(),
     );
     let mut parse_ms = 0.0;
     for profile in [Profile::Plain, Profile::C256] {

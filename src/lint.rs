@@ -14,10 +14,10 @@
 //! закрывающая кавычка, хвостовые пробелы, закрыватель незакрытого забора,
 //! закрывающая `$$` незакрытого блока формулы.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::blocks::{is_table_sep, split_cells, Mask, Unpaired};
-use crate::util::{is_js_ws, js_trim, normalize_eol, safe_href};
+use crate::util::{is_js_ws, normalize_eol, safe_href};
 
 #[derive(Debug, Clone)]
 pub struct LintIssue {
@@ -27,31 +27,6 @@ pub struct LintIssue {
     pub warn: bool,
     pub msg: String,
     pub fixable: bool,
-}
-
-fn strip_quote_prefixes(l: &str) -> &str {
-    // ^(\s*> ?)* — подряд идущие группы «пробельные, «>», пробел»
-    let mut s = l;
-    'outer: loop {
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            let c = s[i..].chars().next().unwrap();
-            if is_js_ws(c) {
-                i += c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if b.get(i) == Some(&b'>') {
-            s = &s[i + 1..];
-            if s.starts_with(' ') {
-                s = &s[1..];
-            }
-            continue 'outer;
-        }
-        return s;
-    }
 }
 
 /// `mask` — от `MdParser::parse_with_mask` этого же текста.
@@ -69,7 +44,6 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
         .iter()
         .map(|&(open, _)| (open + 1, lines.get(open).is_some_and(|l| l.contains("\\["))))
         .collect();
-    let (math_ticks, math_open_end) = inline_math_lines(mask);
     // строка → почему не закрылись `$`, не похожие на цену
     let mut dollars: HashMap<usize, Vec<Unpaired>> = HashMap::new();
     for &(line, reason, price) in &mask.unclosed_dollar {
@@ -106,10 +80,12 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
         if mask.fenced.get(idx) == Some(&true) || mask.math.get(idx) == Some(&true) {
             continue;
         }
+        // что на строке занимает дословная зона (формула, код-спан)
+        let zones = zones_of(l, mask, idx);
         // хвостовые пробелы: не пустые и не ровно два пробела; строка,
         // кончающаяся внутри инлайн-формулы, — не пробелы, а её содержимое
         let tw_len = l.len() - l.trim_end_matches([' ', '\t']).len();
-        if tw_len > 0 && &l[l.len() - tw_len..] != "  " && !math_open_end.contains(&idx) {
+        if tw_len > 0 && &l[l.len() - tw_len..] != "  " && !zones.open_end {
             issues.push(LintIssue {
                 line: ln,
                 warn: true,
@@ -118,12 +94,10 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
                 fixable: true,
             });
         }
-        // экранированные кавычки (\`) — literal по спеке, в нечётность не играют;
-        // кавычки внутри инлайн-формулы — её содержимое, тоже не считаются
-        let stripped = strip_escape_pairs(l);
-        let plain = stripped.matches('`').count();
-        let in_math = math_ticks.get(&idx).map(|t| t.1).unwrap_or(0);
-        if plain < in_math || plain % 2 != in_math % 2 {
+        // кавычки вне дословных зон и без экранирования (\`): нечётное число —
+        // незакрытый код-спан. Та же арифметика, что у автофикса: одна на обе
+        let plain = strip_escape_pairs(l).matches('`').count();
+        if plain.saturating_sub(zones.ticks) % 2 == 1 {
             issues.push(LintIssue {
                 line: ln,
                 warn: true,
@@ -132,18 +106,25 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
             });
         }
         // решётки, за которыми сразу идёт текст (не пробел и не решётка):
-        // «#» в классе не даёт жадному подбору откатиться и ложно флаговать ## с пробелом
-        if no_space_after_hash(l) {
-            issues.push(LintIssue {
-                line: ln,
-                warn: false,
-                msg: "Нет пробела после #".to_string(),
-                fixable: true,
-            });
+        // «#» в классе не даёт жадному подбору откатиться и ложно флаговать ## с пробелом;
+        // решётка внутри формулы или кода — её содержимое, не заголовок
+        if let Some(off) = heading_space_offset(l) {
+            if !zones.covers(off) {
+                issues.push(LintIssue {
+                    line: ln,
+                    warn: false,
+                    msg: "Нет пробела после #".to_string(),
+                    fixable: true,
+                });
+            }
         }
         // инлайн-ссылки [текст](адрес): угловая форма <…> разворачивается,
-        // скобки и пустой адрес сами по себе ссылку битой не делают
-        for url in inline_link_urls(l) {
+        // скобки и пустой адрес сами по себе ссылку битой не делают;
+        // пример текста внутри код-спана — не ссылка
+        for (at, url) in inline_link_urls(l) {
+            if zones.covers(at) {
+                continue;
+            }
             let url = url
                 .strip_prefix('<')
                 .and_then(|u| u.strip_suffix('>'))
@@ -161,9 +142,9 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
     }
     // строка открывателя, как у незакрытого блока формулы: `lines.len()` при
     // хвостовом переводе строки указывал на строку, которой в файле нет
-    for &open in &mask.unclosed {
+    for unclosed in &mask.unclosed {
         issues.push(LintIssue {
-            line: open + 1,
+            line: unclosed.open + 1,
             warn: false,
             msg: "Незакрытый блок кода".to_string(),
             fixable: true,
@@ -183,7 +164,9 @@ pub fn lint(text: &str, mask: &Mask) -> Vec<LintIssue> {
         {
             let cols = split_cells(lines[i]).len();
             let mut j = i + 2;
-            while j < lines.len() && !js_trim(lines[j]).is_empty() && lines[j].contains('|') {
+            // обход тела — как у рендера: строка без `|` — одна ячейка
+            // (дополнится пустыми), конец — пустая строка или другой блок
+            while j < lines.len() && !crate::blocks::stops_table(lines[j]) {
                 if split_cells(lines[j]).len() != cols {
                     issues.push(LintIssue {
                         line: j + 1,
@@ -214,23 +197,57 @@ fn dollar_msg(reasons: &[Unpaired]) -> &'static str {
     }
 }
 
-/// Что дословные инлайн-зоны заняли на строках документа: строка → кавычки
-/// внутри формул и код-спанов (все и без пар `\X`) и строки, кончающиеся
-/// внутри такой зоны.
-fn inline_math_lines(mask: &Mask) -> (HashMap<usize, (usize, usize)>, HashSet<usize>) {
-    let mut ticks: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut open_end = HashSet::new();
-    // формулы и код-спаны считаются одинаково: их кавычки — содержимое
-    for m in mask.inline_math.iter().chain(&mask.inline_code) {
-        ticks
-            .entry(m.line)
-            .and_modify(|t| *t = (t.0 + m.ticks, t.1 + m.ticks_plain))
-            .or_insert((m.ticks, m.ticks_plain));
-        if m.open_end {
-            open_end.insert(m.line);
-        }
+/// Что линтеру и автофиксу нельзя считать содержимым строки: кавычки
+/// дословных зон (формулы, код-спаны — после снятия пар `\X`), признак
+/// «строка кончается внутри зоны» и диапазоны зон в байтах строки.
+struct Zones {
+    ticks: usize,
+    open_end: bool,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl Zones {
+    /// Байт `at` внутри дословной зоны.
+    fn covers(&self, at: usize) -> bool {
+        self.ranges.iter().any(|&(a, b)| a <= at && at < b)
     }
-    (ticks, open_end)
+}
+
+/// Сводка дословных зон на строке `idx`. Фрагмент зоны ищется в содержимом
+/// строки: у парсера оно могло быть очищено от префикса контейнера, поэтому
+/// диапазон вычисляется по месту вхождения. Нашлись все вхождения — маски
+/// стоят по ним; фрагмент не нашёлся (содержимое у парсера отличается, напр.
+/// табы раскрыты) — строка маскируется целиком: пропуск проверки лучше порчи.
+fn zones_of(body: &str, mask: &Mask, idx: usize) -> Zones {
+    let mut zones = Zones {
+        ticks: 0,
+        open_end: false,
+        ranges: Vec::new(),
+    };
+    let mut whole = false;
+    for m in mask.inline_math.iter().chain(&mask.inline_code) {
+        if m.line != idx {
+            continue;
+        }
+        zones.ticks += m.ticks_plain;
+        zones.open_end |= m.open_end;
+        if m.text.is_empty() {
+            continue;
+        }
+        let mut found = false;
+        let mut from = 0;
+        while let Some(p) = body[from..].find(&m.text) {
+            let at = from + p;
+            zones.ranges.push((at, at + m.text.len()));
+            from = at + m.text.len();
+            found = true;
+        }
+        whole |= !found;
+    }
+    if whole {
+        zones.ranges = vec![(0, body.len())];
+    }
+    zones
 }
 
 /// Удаление пар «\ любой символ» (JS `\\.`): после пары остаются только символы,
@@ -250,28 +267,31 @@ pub(crate) fn strip_escape_pairs(l: &str) -> String {
     out
 }
 
-/// /^ {0,3}#{1,6}[^ \t#]/
-fn no_space_after_hash(l: &str) -> bool {
+/// /^ {0,3}#{1,6}[^ \t#]/ — смещение последней решётки серии, за которым
+/// сразу идёт текст. Одна точка правды для линтера и автофикса: счёт решёток
+/// ведётся поверх отступа, серия из семи и больше — не заголовок.
+fn heading_space_offset(l: &str) -> Option<usize> {
     let b = l.as_bytes();
     let mut j = 0;
     while j < 3 && b.get(j) == Some(&b' ') {
         j += 1;
     }
-    let mut n = 0;
-    while n < 6 && b.get(j + n) == Some(&b'#') {
+    let mut n = j;
+    while n - j < 6 && b.get(n) == Some(&b'#') {
         n += 1;
     }
-    if n == 0 {
-        return false;
+    if n == j || b.get(n) == Some(&b'#') {
+        // серии решёток не было или их больше шести — не заголовок
+        return None;
     }
-    match b.get(j + n) {
-        Some(&c) => !matches!(c, b' ' | b'\t' | b'#'),
-        None => false,
+    match b.get(n) {
+        Some(&c) if c != b' ' && c != b'\t' => Some(n - 1),
+        _ => None,
     }
 }
 
-/// /\[([^\]]+)\]\(([^)\s]*)\)/g — адреса инлайн-ссылок строки.
-fn inline_link_urls(l: &str) -> Vec<String> {
+/// /\[([^\]]+)\]\(([^)\s]*)\)/g — адреса инлайн-ссылок строки с позицией '['.
+fn inline_link_urls(l: &str) -> Vec<(usize, String)> {
     let b = l.as_bytes();
     let mut urls = Vec::new();
     let mut i = 0;
@@ -307,7 +327,7 @@ fn inline_link_urls(l: &str) -> Vec<String> {
             k += 1;
         }
         if b.get(k) == Some(&b')') {
-            urls.push(l[close + 2..k].to_string());
+            urls.push((i, l[close + 2..k].to_string()));
             i = k + 1;
         } else {
             i += 1;
@@ -439,8 +459,16 @@ mod tests {
 
     #[test]
     fn escaped_backtick_not_counted() {
+        // экранированная кавычка вне код-спана — literal: в нечётность не играет
+        assert!(issues("literal \\`").is_empty());
+        assert!(issues("цена \\`100\\`\n").is_empty());
+        // внутри код-спана экранирований нет (спека): `` \` `` — содержимое кода,
+        // спан закрывается на нём; хвостовая кавычка — незакрытый спан, он виден
         let is = issues("`код \\` внутри`");
-        assert!(is.is_empty(), "парные кавычки с экранированной внутри");
+        assert_eq!(is.len(), 1, "{is:?}");
+        assert!(is[0].msg.contains("кавычек"));
+        // та же строка с честной парой — находок нет
+        assert!(issues("`код \\` внутри` конец`\n").is_empty());
     }
 
     #[test]
@@ -589,188 +617,53 @@ mod tests {
 
 /* ===== Автофикс — верный порт _applyFixes (md-editor.js:1526–1571) ===== */
 
-/// `^\s*(`{3,}|~{3,})` на строке после снятия префиксов цитат.
-fn fence_marker_ahead(bare: &str) -> bool {
-    let b = bare.as_bytes();
-    let mut i = 0;
+/// Строки текста парами (содержимое, концовка); CRLF распознаётся раньше
+/// одиноких CR и LF. В смешанном тексте каждая физическая строка — своя
+/// пара, и индекс пары — строка парсера: `normalize_eol` делит текст по тем
+/// же концовкам, маска дословных зон прикладывается без смещений.
+fn lines_with_endings(text: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
     while i < b.len() {
-        let c = bare[i..].chars().next().unwrap();
-        if is_js_ws(c) {
-            i += c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    match b.get(i) {
-        Some(&c @ (b'`' | b'~')) => {
-            let mut n = 0;
-            while b.get(i + n) == Some(&c) {
-                n += 1;
-            }
-            n >= 3
-        }
-        _ => false,
-    }
-}
-
-/// `^(\s*(?:> ?)*)(`{3,}|~{3,})` — (префикс контейнера, маркер забора).
-fn fence_open_prefix(l: &str) -> Option<(String, String)> {
-    let b = l.as_bytes();
-    let mut i = 0;
-    loop {
-        // \s*
-        while i < b.len() {
-            let c = l[i..].chars().next().unwrap();
-            if is_js_ws(c) {
-                i += c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        // (> ?)*
-        if b.get(i) == Some(&b'>') {
-            i += 1;
-            if b.get(i) == Some(&b' ') {
+        let (skip, ending) = match b[i] {
+            b'\r' if b.get(i + 1) == Some(&b'\n') => (2, "\r\n"),
+            b'\r' => (1, "\r"),
+            b'\n' => (1, "\n"),
+            _ => {
                 i += 1;
+                continue;
             }
-            continue;
-        }
-        break;
+        };
+        out.push((&text[start..i], ending));
+        i += skip;
+        start = i;
     }
-    match b.get(i) {
-        Some(&c @ (b'`' | b'~')) => {
-            let start = i;
-            while b.get(i) == Some(&c) {
-                i += 1;
-            }
-            if i - start >= 3 {
-                Some((l[..start].to_string(), l[start..i].to_string()))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    out.push((&text[start..], ""));
+    out
 }
 
-/// Вставка пробела после всей серии решёток: `^ {0,3}(#{1,6})(?=[^ \t#])` → `$1 `.
-fn insert_space_after_hashes(l: &str) -> String {
-    let b = l.as_bytes();
-    let mut j = 0;
-    while j < 3 && b.get(j) == Some(&b' ') {
-        j += 1;
-    }
-    let mut n = j;
-    while n < 6 && b.get(n) == Some(&b'#') {
-        n += 1;
-    }
-    if n == j || (n >= 6 && b.get(n) == Some(&b'#')) {
-        // серии решёток не было (или больше шести — не заголовок)
-        return l.to_string();
-    }
-    if matches!(b.get(n), Some(&c) if c != b' ' && c != b'\t' && c != b'#') {
-        let mut out = String::with_capacity(l.len() + 1);
-        out.push_str(&l[..n]);
-        out.push(' ');
-        out.push_str(&l[n..]);
-        out
-    } else {
-        l.to_string()
-    }
+/// Вставка пробела за последней решёткой серии (`at` от `heading_space_offset`):
+/// уровень заголовка сохраняется.
+fn insert_space_after_hashes(l: &str, at: usize) -> String {
+    let mut out = String::with_capacity(l.len() + 1);
+    out.push_str(&l[..at + 1]);
+    out.push(' ');
+    out.push_str(&l[at + 1..]);
+    out
 }
 
-/// Строки текста вместе с его концом строк: CRLF, LF или (если LF нет
-/// вовсе) одинокий CR. В смешанном тексте одинокий CR остаётся внутри строки —
-/// автофикс не должен переписывать концовки.
-fn split_by_eol(text: &str) -> (&'static str, Vec<&str>) {
-    if text.contains("\r\n") {
-        ("\r\n", text.split("\r\n").collect())
-    } else if text.contains('\n') || !text.contains('\r') {
-        ("\n", text.split('\n').collect())
-    } else {
-        ("\r", text.split('\r').collect())
-    }
-}
-
-/// Соответствие строк автофикса строкам парсера. Парсер делит текст по всем
-/// концам строк (CRLF, LF, одинокий CR — `normalize_eol`), автофикс — только
-/// по концовке файла, чтобы записать её же. В смешанном тексте одинокий CR
-/// остаётся внутри строки автофикса, и одна строка автофикса охватывает
-/// несколько строк парсера.
-struct FixLines {
-    /// строка парсера → строка автофикса, с которой она начинается
-    /// (None — она начинается внутри строки автофикса, после одинокого CR)
-    starts: Vec<Option<usize>>,
-    /// строка автофикса → номер первой строки парсера, которую она охватывает
-    first: Vec<usize>,
-}
-
-impl FixLines {
-    fn new(lines: &[String], eol: &str) -> Self {
-        let mut starts: Vec<Option<usize>> = Vec::with_capacity(lines.len());
-        let mut first: Vec<usize> = Vec::with_capacity(lines.len());
-        for (k, l) in lines.iter().enumerate() {
-            first.push(starts.len());
-            starts.push(Some(k));
-            // одинокий CR — всегда конец строки для парсера и никогда для
-            // автофикса; в режиме CR концовки файла уже разделили все
-            let inner = if eol == "\r" {
-                0
-            } else {
-                l.matches('\r').count()
-            };
-            for _ in 0..inner {
-                starts.push(None);
-            }
-        }
-        Self { starts, first }
-    }
-
-    /// Строка автофикса охватывает строку блока формулы: её содержимое
-    /// дословное, чинить нельзя.
-    fn in_math(&self, line: usize, mask: &Mask) -> bool {
-        let from = self.first[line];
-        let to = self
-            .first
-            .get(line + 1)
-            .copied()
-            .unwrap_or(self.starts.len());
-        (from..to).any(|n| mask.math.get(n) == Some(&true))
-    }
-
-    /// Строку парсера автофикс умеет сделать началом строки файла: это
-    /// нужно и открывателю (откуда берётся префикс), и закрывающей.
-    fn line_start(&self, source_line: usize) -> Option<usize> {
-        self.starts.get(source_line).copied().flatten()
-    }
-
-    /// Строка автофикса, в которую попадает строка парсера: та, где она
-    /// начинается, а начавшаяся после одинокого CR — предыдущая.
-    fn fix_line(&self, source_line: usize) -> Option<usize> {
-        self.line_start(source_line).or_else(|| {
-            self.starts[..source_line.min(self.starts.len())]
-                .iter()
-                .rev()
-                .find_map(|s| *s)
-        })
-    }
-}
-
-/// Закрывающая строка незакрытого блока формулы: контейнерный префикс
-/// строки-открывателя, в котором маркеры цитат сохранены, а остальное
-/// (отступ, маркер списка) заменено пробелами той же ширины. `$$` (или `\]`
-/// у блока, открытого `\[`) встаёт в ту же колонку, что и у открывателя, и
-/// принадлежит тому же контейнеру (у цитаты — с её маркерами, у пункта
-/// списка — с отступом содержимого).
-fn math_closer(opener: &str) -> String {
-    let (at, close) = match opener.rfind("\\[") {
-        Some(at) => (at, "\\]"),
-        None => (opener.rfind("$$").unwrap_or(0), "$$"),
-    };
+/// Префикс контейнера из начала строки-открывателя до колонки `at`: маркеры
+/// цитат сохранены, остальное (отступ, маркер списка) заменено пробелами
+/// той же экранной ширины. Закрыватель встаёт в ту же колонку, что и
+/// открыватель, и принадлежит тому же контейнеру (у цитаты — с её маркерами,
+/// у пункта списка — с отступом содержимого).
+fn container_prefix(src: &str, at: usize) -> String {
     let mut out = String::new();
     let mut col = 0usize;
     let mut after_quote = false;
-    for ch in opener[..at].chars() {
+    for ch in src[..at].chars() {
         match ch {
             '>' => {
                 out.push('>');
@@ -794,81 +687,73 @@ fn math_closer(opener: &str) -> String {
             }
         }
     }
+    out
+}
+
+/// Закрывающая строка незакрытого блока формулы: `$$` (или `\]` у блока,
+/// открытого `\[`) в колонке открывателя.
+fn math_closer(opener: &str) -> String {
+    let (at, close) = match opener.rfind("\\[") {
+        Some(at) => (at, "\\]"),
+        None => (opener.rfind("$$").unwrap_or(0), "$$"),
+    };
+    let mut out = container_prefix(opener, at);
     out.push_str(close);
     out
 }
 
-#[allow(clippy::needless_range_loop)] // индексная запись в lines — как в JS-порте
+/// Закрывающая строка незакрытого забора: маркер того же знака и длины, что
+/// у открывателя (парсер хранит оба), в колонке открывателя. `None` — маркер
+/// в строке открывателя не найден: правка не вносится.
+fn fence_closer(opener: &str, ch: u8, len: usize) -> Option<String> {
+    let c = ch as char;
+    let at = opener.find(c)?;
+    let mark = c.to_string().repeat(len);
+    if !opener[at..].starts_with(&mark) {
+        return None;
+    }
+    Some(container_prefix(opener, at) + &mark)
+}
+
 /// Автоисправление разметки: пробел после решёток, добор кавычки,
 /// нормализация хвостовых пробелов (ровно два = жёсткий перенос),
-/// закрыватель незакрытого забора с его префиксом, закрывающая `$$`
-/// незакрытого блока формулы. `mask` — от `MdParser::parse_with_mask` этого же
-/// текста: блоки формул парсер знает, а линейный скан здесь — нет.
+/// закрыватель незакрытого забора, закрывающая `$$` незакрытого блока
+/// формулы. `mask` — от `MdParser::parse_with_mask` этого же текста: где
+/// кончаются дословные зоны и незакрытые блоки, знает только парсер, —
+/// своего линейного скана заборов здесь больше нет.
 pub fn fix(text: &str, mask: &Mask) -> String {
-    // правки вносятся в содержимое строки, концовки записываются те же:
-    // с split('\n') строка CRLF кончалась на \r, и добираемая кавычка
-    // вставала после него, ломая конец строки, а хвостовые пробелы не чинились
-    let (eol, lines) = split_by_eol(text);
-    let mut lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
-    let fix_lines = FixLines::new(&lines, eol);
-    // инлайн-формулы — по строкам автофикса: кавычки внутри формулы не
-    // добираются, концы строк внутри формулы не чистятся
-    let (ticks, open_end) = inline_math_lines(mask);
-    let mut math_ticks: HashMap<usize, (usize, usize)> = HashMap::new();
-    for (line, t) in ticks {
-        if let Some(k) = fix_lines.fix_line(line) {
-            math_ticks
-                .entry(k)
-                .and_modify(|sum| *sum = (sum.0 + t.0, sum.1 + t.1))
-                .or_insert(t);
-        }
-    }
-    let math_open_end: HashSet<usize> = open_end
-        .into_iter()
-        .filter_map(|line| fix_lines.fix_line(line))
+    // правки вносятся в содержимое строк, концовки записываются те же:
+    // CRLF, LF и одинокий CR остаются каждый своим
+    let lines = lines_with_endings(text);
+    let mut out: Vec<(String, String)> = lines
+        .iter()
+        .map(|&(b, e)| (b.to_string(), e.to_string()))
         .collect();
-    let mut in_fence = false;
-    // закрыватель повторяет префикс открывателя: отступ и маркеры цитат
-    // определяют контейнер, тот же символ и длина закрывают именно его
-    let mut fence_closer = String::from("```");
-    for idx in 0..lines.len() {
-        let l0 = lines[idx].clone();
-        // строка блока формулы — дословная: не чинится и не переключает забор
-        // («```» внутри формулы — её содержимое, а не ограждение кода)
-        if fix_lines.in_math(idx, mask) {
+
+    for (idx, slot) in out.iter_mut().enumerate() {
+        // дословная строка (забор кода, блок формулы) не чинится и не
+        // переключает никаких заборов: «```» внутри формулы — её содержимое
+        if mask.fenced.get(idx) == Some(&true) || mask.math.get(idx) == Some(&true) {
             continue;
         }
-        // как и в линтере: забор внутри цитаты ("> ```") — тоже граница блока
-        if fence_marker_ahead(strip_quote_prefixes(&l0)) {
-            if !in_fence {
-                if let Some((pfx, mark)) = fence_open_prefix(&l0) {
-                    fence_closer = pfx + &mark;
-                }
+        let zones = zones_of(&slot.0, mask, idx);
+        let mut l = std::mem::take(&mut slot.0);
+        // пробел вставляется после всей серии решёток — уровень сохраняется;
+        // решётка внутри формулы или код-спана — её содержимое, не заголовок
+        if let Some(off) = heading_space_offset(&l) {
+            if !zones.covers(off) {
+                l = insert_space_after_hashes(&l, off);
             }
-            in_fence = !in_fence;
-            continue;
         }
-        if in_fence {
-            continue;
-        }
-        let mut l = l0.clone();
-        let mut changed = false;
-        // пробел вставляется после всей серии решёток — уровень сохраняется
-        if no_space_after_hash(&l) {
-            l = insert_space_after_hashes(&l);
-            changed = true;
-        }
-        // в отличие от линтера — считаются ВСЕ кавычки строки (как в JS);
-        // кавычки инлайн-формулы — её содержимое: одна внутри `$x`y$` —
-        // не незакрытый код-спан, и добирать её не нужно
-        let all = l.matches('`').count();
-        let in_math = math_ticks.get(&idx).map(|t| t.0).unwrap_or(0);
-        if all < in_math || all % 2 != in_math % 2 {
+        // кавычки вне дословных зон и без экранирования: нечётное число —
+        // добирается одна. Та же арифметика, что у линтера: экранированная
+        // кавычка — literal, одиночная внутри парных серий — содержимое кода
+        let plain = strip_escape_pairs(&l).matches('`').count();
+        if plain.saturating_sub(zones.ticks) % 2 == 1 {
             l.push('`');
-            changed = true;
         }
         let trailing = l.len() - l.trim_end_matches([' ', '\t']).len();
-        if trailing > 0 && !math_open_end.contains(&idx) {
+        if trailing > 0 && !zones.open_end {
             let head = &l[..l.len() - trailing];
             let tail = &l[l.len() - trailing..];
             // два пробела в конце — жёсткий перенос по CommonMark: ровно два
@@ -877,53 +762,59 @@ pub fn fix(text: &str, mask: &Mask) -> String {
             } else {
                 head.to_string()
             };
-            changed = true;
         }
-        if changed {
-            lines[idx] = l;
-        }
+        slot.0 = l;
     }
-    // незакрытые блоки формул: закрывающая ставится сразу за блоком, с
-    // контейнерным префиксом открывателя; с конца документа — чтобы более
-    // ранние позиции не смещались. Блок, чья граница оказалась внутри строки
-    // автофикса (одинокий CR в смешанном тексте), автофиксом не закрывается
-    let mut closers: Vec<(usize, String)> = mask
-        .unclosed_math
-        .iter()
-        .filter_map(|&(open, end)| {
-            let opener = fix_lines.line_start(open)?;
-            let at = if end >= fix_lines.starts.len() {
-                lines.len()
-            } else {
-                fix_lines.line_start(end)?
-            };
-            Some((at, math_closer(&lines[opener])))
-        })
-        .collect();
+    // незакрытые блоки (заборы кода и формулы): закрыватель ставится сразу
+    // за содержимым блока, с контейнерным префиксом открывателя; с конца
+    // документа — чтобы более ранние позиции не смещались
+    let mut closers: Vec<(usize, String, usize)> = Vec::new();
+    for u in &mask.unclosed {
+        let Some(&(opener, _)) = lines.get(u.open) else {
+            continue;
+        };
+        let Some(closer) = fence_closer(opener, u.ch, u.len) else {
+            continue;
+        };
+        closers.push((u.end.min(lines.len()), closer, u.open));
+    }
+    for &(open, end) in &mask.unclosed_math {
+        let Some(&(opener, _)) = lines.get(open) else {
+            continue;
+        };
+        closers.push((end.min(lines.len()), math_closer(opener), open));
+    }
     closers.sort_by_key(|closer| std::cmp::Reverse(closer.0));
     closers.dedup_by(|a, b| a.0 == b.0);
-    for (mut at, closer) in closers {
-        if at == lines.len() && lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
-            // хвостовой \n даёт пустую последнюю строку — закрывающая идёт
-            // перед ней, концовка файла сохраняется
-            at -= 1;
+    for (at, closer, open) in closers {
+        if at == 0 {
+            continue;
         }
-        lines.insert(at, closer);
+        let last = at == out.len();
+        if out[at - 1].1.is_empty() {
+            // последняя строка файла без перевода: разделитель перед
+            // закрывателем — концовка открывателя блока (как раньше делал join)
+            let sep = match lines.get(open) {
+                Some(&(_, e)) if !e.is_empty() => e,
+                _ => "\n",
+            };
+            out[at - 1].1 = sep.to_string();
+        }
+        // закрыватель — отдельная строка с той же концовкой, что у соседа
+        // сверху; в конце файла — последняя строка без своего перевода
+        let closer_end = if last {
+            String::new()
+        } else {
+            out[at - 1].1.clone()
+        };
+        out.insert(at, (closer, closer_end));
     }
-    if in_fence {
-        // завершающий \n даёт пустой последний элемент — закрыватель ставим
-        // сразу после содержимого, сохраняя исходный хвостовой перевод строки
-        let mut trailing_nl = false;
-        if lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-            trailing_nl = true;
-        }
-        lines.push(fence_closer);
-        if trailing_nl {
-            lines.push(String::new());
-        }
+    let mut result = String::with_capacity(text.len() + 16);
+    for (b, e) in out {
+        result.push_str(&b);
+        result.push_str(&e);
     }
-    lines.join(eol)
+    result
 }
 
 #[cfg(test)]
@@ -934,6 +825,12 @@ mod fix_tests {
     fn fix(text: &str) -> String {
         let (_, mask) = MdParser::new().parse_with_mask(text);
         super::fix(text, &mask)
+    }
+
+    /// Отчёт линтера для того же текста.
+    fn issues(text: &str) -> Vec<crate::lint::LintIssue> {
+        let (_, mask) = MdParser::new().parse_with_mask(text);
+        crate::lint::lint(text, &mask)
     }
 
     #[test]
@@ -1114,6 +1011,177 @@ mod fix_tests {
         assert_eq!(
             fix("a\rb\r\n$$\r\nx #нет\r\n"),
             "a\rb\r\n$$\r\nx #нет\r\n$$\r\n"
+        );
+    }
+
+    /// F01: корректные блоки кода автофикс не меняет — границу блока знает
+    /// парсер, а не второй линейный сканер.
+    #[test]
+    fn correct_code_blocks_are_verbatim() {
+        // обычный закрытый забор: содержимое не правится, лишнего ограждения нет
+        assert_eq!(fix("```py\n  #value\n```"), "```py\n  #value\n```");
+        assert_eq!(
+            fix("```py\n  #value\n```\n"),
+            "```py\n  #value\n```\n",
+            "с хвостовым переводом"
+        );
+        // тройные кавычки внутри четырёх — содержимое: закрыватель той же длины
+        assert_eq!(fix("````\n```\nx\n```\n"), "````\n```\nx\n```\n````\n");
+        // ~~~ внутри забора из кавычек — содержимое, а не граница
+        assert_eq!(fix("```\n~~~\nx\n"), "```\n~~~\nx\n```\n");
+        // кавычки внутри забора из тильд
+        assert_eq!(fix("~~~\n`код\n~~~\n"), "~~~\n`код\n~~~\n");
+        // блок с отступом — дословный: кавычка не добирается
+        assert_eq!(fix("    foo `\n"), "    foo `\n");
+        // содержимое забора в цитате тоже не правится
+        assert_eq!(
+            fix("> текст\n> ```\n> #нет  \n> ```\n"),
+            "> текст\n> ```\n> #нет  \n> ```\n"
+        );
+        // ~~~-забор: закрыватель — из тильд, кавычка внутри — содержимое
+        assert_eq!(fix("~~~\n```\nx\n"), "~~~\n```\nx\n~~~\n");
+    }
+
+    /// F01: закрыватель незакрытого забора встаёт в конец контейнера, а
+    /// следующий за ним блок остаётся снаружи.
+    #[test]
+    fn unclosed_fence_closer_stays_in_container() {
+        // цитата кончилась на пустой строке: закрыватель до неё, «#next» — снаружи
+        let fixed = fix("> ```md\n> foo\n\n#next\n");
+        assert_eq!(fixed, "> ```md\n> foo\n> ```\n\n# next\n");
+        // линтер больше не сообщает о незакрытом заборе
+        assert!(
+            issues(&fixed)
+                .iter()
+                .all(|i| i.msg != "Незакрытый блок кода"),
+            "{:?}",
+            issues(&fixed)
+        );
+        // закрыватель до пустых строк конца документа
+        assert_eq!(fix("```\nx\n\n\n"), "```\nx\n```\n\n\n");
+        // в пункте списка закрыватель с отступом пункта
+        assert_eq!(fix("- ```\n  код\n\n- b"), "- ```\n  код\n  ```\n\n- b");
+        // два незакрытых забора (цитата и верхний уровень) — оба закрываются
+        assert_eq!(
+            fix("> ```\n> a\n\n~~~\nb\n"),
+            "> ```\n> a\n> ```\n\n~~~\nb\n~~~\n"
+        );
+    }
+
+    /// F02: автофикс не разрушает корректный код-спан и экранированные кавычки;
+    /// линтер и автофикс считают кавычки одинаково.
+    #[test]
+    fn code_span_and_escapes_are_verbatim() {
+        assert_eq!(
+            fix("literal \\`"),
+            "literal \\`",
+            "экранированная — literal"
+        );
+        assert_eq!(
+            fix("``a ` b``"),
+            "``a ` b``",
+            "одиночная кавычка внутри парных серий — содержимое"
+        );
+        assert_eq!(fix("`a` и `b`\n"), "`a` и `b`\n");
+        // линтер на тех же входах молчит
+        for text in ["literal \\`", "``a ` b``", "`a` и `b`\n"] {
+            assert!(issues(text).is_empty(), "{text:?}");
+        }
+        // незакрытый однострочный спан — по-прежнему добирается
+        assert_eq!(fix("a ``b"), "a ``b", "чётные серии не дополняются");
+        assert_eq!(fix("a `b\n"), "a `b`\n");
+    }
+
+    /// F03: «#» внутри многострочной формулы или код-спана — их содержимое.
+    #[test]
+    fn hash_inside_literal_is_verbatim() {
+        let text = "a $x\n#z\ny$\n";
+        assert_eq!(fix(text), text, "решётка внутри формулы не правится");
+        assert!(issues(text).is_empty());
+        let text = "`start\n#text\nend`\n";
+        assert_eq!(fix(text), text, "решётка внутри код-спана не правится");
+        assert!(issues(text).is_empty());
+        // пример ссылки внутри код-спана — не ссылка
+        assert!(issues("`[a](javascript:x)`").is_empty());
+        // настоящая ссылка по-прежнему видна
+        assert_eq!(issues("[x](javascript:alert(1))\n").len(), 1);
+        // снаружи решётка правится как раньше
+        assert_eq!(fix("#нет $x$\n"), "# нет $x$\n");
+    }
+
+    /// F04: смешанные CRLF и LF — каждая физическая строка своя, маска и
+    /// правки без смещений, концовки сохраняются.
+    #[test]
+    fn mixed_endings_are_aligned() {
+        // раньше чинилась только «#one»: разбиение шло по одной концовке файла
+        assert_eq!(
+            fix("abc\r\n#one\n#two\r\n"),
+            "abc\r\n# one\n# two\r\n",
+            "обе решётки чинятся, концовки на месте"
+        );
+        // линтер видит обе строки
+        let lns: Vec<usize> = issues("abc\r\n#one\n#two\r\n")
+            .iter()
+            .map(|i| i.line)
+            .collect();
+        assert_eq!(lns, vec![2, 3]);
+        // дословная строка с чужой концовкой не чинится, соседняя — чинится
+        assert_eq!(
+            fix("a\n```\n#literal   \r\n```\n#next\n"),
+            "a\n```\n#literal   \r\n```\n# next\n"
+        );
+        // хвостовые пробелы с CRLF нормализуются
+        assert_eq!(fix("три   \r\n"), "три  \r\n");
+    }
+
+    /// Правка идемпотентна: повторный прогон ничего не меняет (входы F01–F04).
+    #[test]
+    fn fix_is_idempotent() {
+        for text in [
+            "```py\n  #value\n```\n",
+            "literal \\`\n",
+            "``a ` b``\n",
+            "a $x\n#z\ny$\n",
+            "abc\r\n#one\n#two\r\n",
+            "> ```md\n> foo\n\n#next\n",
+            "$$\nx\n\n\n",
+            "  #####bad\n   ####bad\n",
+        ] {
+            let once = fix(text);
+            let twice = fix(&once);
+            assert_eq!(once, twice, "{text:?}");
+            // правка с новой маской: после правки парсер видит те же зоны
+            let (_, mask) = MdParser::new().parse_with_mask(&once);
+            assert_eq!(
+                super::fix(&once, &mask),
+                once,
+                "правка с новой маской: {once:?}"
+            );
+        }
+    }
+
+    /// F05: отступ не съедает лимит из шести решёток; диагностика и правка
+    /// согласованы.
+    #[test]
+    fn indented_heading_limit() {
+        assert_eq!(
+            fix("  #####bad\n   ####bad\n"),
+            "  ##### bad\n   #### bad\n"
+        );
+        // уровни 1–7 и отступы 0–3
+        assert_eq!(fix(" #нет"), " # нет");
+        assert_eq!(fix("  ##нет"), "  ## нет");
+        assert_eq!(fix("   ######нет"), "   ###### нет");
+        assert_eq!(fix("    #нет"), "    #нет", "отступ 4 — код, не заголовок");
+        assert_eq!(
+            fix("  #######нет"),
+            "  #######нет",
+            "семь решёток с отступом — не заголовок"
+        );
+        let is = issues("  #####bad\n   ####bad\n");
+        assert_eq!(
+            is.iter().map(|i| (i.line, i.warn)).collect::<Vec<_>>(),
+            vec![(1, false), (2, false)]
         );
     }
 }
