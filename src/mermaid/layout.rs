@@ -26,7 +26,10 @@ type Line = Vec<(Style, String)>;
 /// обрезки
 type PhPic = (Vec<Vec<super::Pc>>, Vec<u8>, usize, usize, usize, usize);
 
-const MAX_CELLS: usize = 120_000;
+/// бюджет канвы: каждый узел с полными аннотациями стоит сотни клеток, и
+/// большой легитимный документ легко запрашивает 150–250 тысяч; патологию
+/// отсекает всё ещё жёсткий потолок
+const MAX_CELLS: usize = 400_000;
 /// подпись узла шире — переносится по словам
 const LABEL_WRAP: usize = 24;
 const EDGE_WRAP: usize = 16;
@@ -97,6 +100,13 @@ pub(crate) fn draw(flow: &Flow, dir: Dir, width: usize, look: Look, roomy: bool)
     let mut l = Layout::new(flow, dir, roomy);
     l.build()?;
     let (w, h) = l.canvas_size();
+    if std::env::var_os("MD2ANSI_LAYOUT_DEBUG").is_some() {
+        eprintln!(
+            "layout: canvas={w}x{h} cells={} width={width} direction={:?}",
+            w.saturating_mul(h),
+            dir
+        );
+    }
     if w > width || w.saturating_mul(h) > MAX_CELLS {
         return None;
     }
@@ -859,6 +869,10 @@ impl<'a> Layout<'a> {
             } else if free(self, u, false) && free(self, v, false) {
                 0
             } else {
+                eprintln!(
+                    "back_lanes: ребро {} ({}->{}) не имеет свободного фланга",
+                    ei, u, v
+                );
                 return false;
             };
             let span = (self.rank[v], self.rank[u]);
@@ -1063,7 +1077,12 @@ impl<'a> Layout<'a> {
             }
         }
         let mut settled = false;
-        for _ in 0..32 {
+        // потолок итераций: смещения монотонны (клетки только отодвигаются
+        // вправо, позиции рамок только растут), так что цикл сходится или
+        // упирается в противоречие. 32 прохода не хватало большим схемам с
+        // дюжиной рамок — им требовались сотни проходов
+        let settle_cap = 512;
+        for _ in 0..settle_cap {
             let mut moved = false;
             for level in &ranks {
                 let mut prev_end: Option<isize> = None;
@@ -2023,6 +2042,9 @@ impl<'a> Layout<'a> {
                 }
             }
             self.label_miss.set(true);
+            if std::env::var_os("MD2ANSI_LAYOUT_DEBUG").is_some() {
+                eprintln!("label_miss: {lines:?} варианты {variants:?} не подошли");
+            }
             None
         };
         for (ei, path) in self.paths.iter().enumerate() {
@@ -2051,10 +2073,14 @@ impl<'a> Layout<'a> {
                 // соседние места — запас: каждое проверяется на пустоту,
                 // лишняя попытка ничего не портит
                 let mut spots = vec![(at.0, at.1)];
-                for dy in [-1isize, 1, -2, 2] {
+                for dy in [
+                    -1isize, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8, -9, 9, -10, 10,
+                ] {
                     spots.push((at.0, at.1 + dy));
                 }
-                for dx in [-1isize, 1, -2, 2] {
+                for dx in [
+                    -1isize, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8, -9, 9, -10, 10,
+                ] {
                     spots.push((at.0 + dx, at.1));
                 }
                 if let Some((x, y)) = try_place(taken, lines, &spots) {
@@ -2076,7 +2102,10 @@ impl<'a> Layout<'a> {
                     let want = if side > 0 { right } else { left };
                     let other = if side > 0 { left } else { right };
                     let mut spots = Vec::new();
-                    for dy in [0isize, -1, 1, -2, 2] {
+                    for dy in [
+                        0isize, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8, -9, 9, -10,
+                        10,
+                    ] {
                         spots.push((want, mid_y + dy));
                         spots.push((other, mid_y + dy));
                     }
@@ -2086,7 +2115,10 @@ impl<'a> Layout<'a> {
                     let x = mid.0 - wide / 2;
                     let above = mid.1 - rows;
                     let mut spots = Vec::new();
-                    for dx in [0isize, -1, 1, -2, 2] {
+                    for dx in [
+                        0isize, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8, -9, 9, -10,
+                        10,
+                    ] {
                         spots.push((x + dx, above));
                         spots.push((x + dx, mid.1 + 1));
                     }
@@ -2117,7 +2149,9 @@ impl<'a> Layout<'a> {
                 let rows = lines.len() as isize;
                 let top = if dy > 0 { y0 + 1 } else { y0 - rows };
                 let mut spots = vec![(x, top), (other, top)];
-                for dyy in [-1isize, 1, -2, 2] {
+                for dyy in [
+                    -1isize, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8, -9, 9, -10, 10,
+                ] {
                     spots.push((x, top + dyy));
                     spots.push((other, top + dyy));
                 }
@@ -2134,7 +2168,9 @@ impl<'a> Layout<'a> {
                 let x = lo + 1 + (free - wide.min(free)) / 2;
                 let above = y0 - lines.len() as isize;
                 let mut spots = vec![(x, above), (x, y0 + 1)];
-                for dx in [-1isize, 1, -2, 2] {
+                for dx in [
+                    -1isize, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8, -9, 9, -10, 10,
+                ] {
                     spots.push((x + dx, above));
                     spots.push((x + dx, y0 + 1));
                 }
