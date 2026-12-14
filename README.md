@@ -18,6 +18,25 @@ sequences; if it cannot do even that, you still get neatly laid-out text.
 
 ![The --tui editor: the source on the left, the live preview on the right](docs/screenshot-tui.png)
 
+## Contents
+
+1. [Why](#why)
+2. [Installation](#installation)
+3. [First run](#first-run)
+4. [What you will see](#what-you-will-see)
+5. [Color](#color)
+6. [Formulas](#formulas)
+7. [Diagrams](#diagrams)
+8. [Editor: `--tui`](#editor---tui)
+9. [Midnight Commander](#midnight-commander)
+10. [Checking and fixing markup](#checking-and-fixing-markup)
+11. [Flag reference](#flag-reference)
+12. [Environment](#environment)
+13. [Exit codes](#exit-codes)
+14. [How it works](#how-it-works)
+15. [Tests](#tests)
+16. [License](#license)
+
 ## Why
 
 Markdown is convenient to write but inconvenient to read in a terminal: a source
@@ -160,18 +179,23 @@ three differ in the number of shades.
 
 | `--color` | What you get |
 |---|---|
-| `auto` (default) | the decision is made from the environment — table below |
+| `auto` (default) | the decision is made from the environment — check order below |
 | `always` | truecolor no matter where the output goes |
 | `never` | `plain`: no color, attributes stay |
 | `text` | no ANSI at all; for the mc viewer and pipelines that need clean text |
 | `truecolor`, `256`, `16` | the given palette, with no degradation |
 
 In `auto` mode the checks run top to bottom, and the first one that applies
-wins. Running from the built-in mc viewer gives `text`. A non-empty `NO_COLOR`
-or `TERM=dumb` gives `plain`, and the same happens when the output does not go
-to a terminal and `CLICOLOR_FORCE` is not set. If `COLORTERM` mentions
-`truecolor` or `24bit`, truecolor is turned on; if `TERM` contains `256color`,
-256 colors; a live terminal without hints gets a modest 16 colors.
+wins:
+
+| Check | Result |
+|---|---|
+| running from the built-in mc viewer | `text` |
+| a non-empty `NO_COLOR` or `TERM=dumb` | `plain` |
+| output not going to a terminal and `CLICOLOR_FORCE` not set | `plain` |
+| `COLORTERM` mentions `truecolor` or `24bit` | truecolor |
+| `TERM` contains `256color` | `256` |
+| a live terminal without hints | `16` |
 
 The palette of roles — headings, code, markers, links, frames — is a set of
 constants in `src/ansi.rs`, easy to rewrite for your own theme.
@@ -183,6 +207,7 @@ author, but in a terminal it looks like a pile of backslashes and curly braces.
 md2ansi draws them with Unicode characters, with no engine such as KaTeX and
 not a single external dependency. A terminal is not TeX: it has neither fonts
 nor sizes, so the notation is translated into what screen cells can convey at
+Here are the rules and the behavior; the full sheet with a sample of every construct is in [`formulas.md`](formulas.md).
 all. The numerator stands above the bar, the denominator below it, the root
 gets an overline, superscripts and subscripts become superscript and subscript
 characters, and where Unicode has no suitable character, they stand above and
@@ -547,6 +572,30 @@ The `--mermaid=source` flag prints every `mermaid` fence as an ordinary code
 block — for when the source has to be carried from the document into
 mermaid.
 
+### Surfaces
+
+What a diagram looks like depends on the terminal: the more it can do, the
+closer the drawing is to a real diagram.
+
+In a terminal with the graphics protocol (kitty and kin) a diagram is drawn
+**in sub-pixels**: smooth shape outlines, curved edges, triangular arrows —
+an image with a transparent background that the live text is laid over. It
+turns on by itself (`--graphics auto` is the default). The image is bound to
+text cells: it rides with the lines when you scroll and stays in the editor
+history. In terminals with 256 colors and truecolor (`--color=256`,
+`--color=truecolor`) a diagram is drawn **in sub-cell dots** — two by four
+dots per cell (Braille), continuous lines, no underlays. On 16 colors and
+without color at all it is **line characters**, like the samples above.
+Anything that did not parse or did not fit prints as the source. The full
+description of the mechanics is in `docs/graphics-protocol.md`.
+
+| Terminal and profile | What the user sees |
+|:--|:--|
+| kitty, Ghostty, WezTerm | a sub-pixel image with text laid over it |
+| 256 colors and truecolor | 2×4 sub-cell dots per cell, no underlays |
+| 16 colors, `never`, `text` | line-drawing characters |
+| a diagram that did not parse or fit | the source as a code block |
+
 ## Editor: `--tui`
 
 The `--tui` flag opens an editor with a live preview: the text with line
@@ -731,7 +780,7 @@ preserved: the edits are made inside the line content, so CRLF stays CRLF.
 | `--color MODE` | `auto`, `always`, `never`, `text`, `truecolor`, `256`, `16` |
 | `--math MODE` | `render` (default) draws formulas, `source` prints LaTeX as is |
 | `--mermaid MODE` | `render` (default) draws diagrams in `mermaid` fences, `source` prints them as code |
-| `--graphics MODE` | `auto` (default) turns on images where the terminal speaks an image protocol (kitty, iTerm2, …), `none` — dots and lines |
+| `--graphics MODE` | `auto` (default) turns on images where the terminal speaks the graphics protocol (kitty, Ghostty, WezTerm and kin); `image` forces images on; `none` — dots and lines. The terminal must support placeholders and answer with its cell size, otherwise there are no images |
 | `--ascii-indices` | superscripts and subscripts always as `x^2`, `y_1` |
 | `--osc8` | OSC 8 hyperlinks instead of the address hint; has no effect with `--color=text` |
 | `--mc` | output for the built-in mc viewer: same as `--color=text`, width no greater than the terminal |
