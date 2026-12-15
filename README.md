@@ -1,22 +1,6 @@
 # md2ansi
 
-md2ansi turns Markdown into text for the terminal: it reads a file or standard
-input, parses the markup, and prints it the way it should look on screen.
-Headings stand out, lists get their markers, tables line up in columns, code is
-highlighted, LaTeX formulas are drawn with Unicode characters — fractions
-with a bar, roots with an overline, superscripts and subscripts — and block
-diagrams from `mermaid` fences come out as drawings — whatever the
-terminal can do: a sub-pixel image, dots, or line characters.
-
-It is a single executable built from the Rust standard library alone. It needs
-no interpreter, no fonts, and no graphical environment: it works over ssh, in a
-pipeline, inside `less -R`, and in the built-in viewer of Midnight Commander.
-If the terminal cannot do color, md2ansi notices and prints text without escape
-sequences; if it cannot do even that, you still get neatly laid-out text.
-
 [Русская версия](README.ru.md)
-
-![The --tui editor: the source on the left, the live preview on the right](docs/screenshot-tui.png)
 
 ## Contents
 
@@ -36,6 +20,24 @@ sequences; if it cannot do even that, you still get neatly laid-out text.
 14. [How it works](#how-it-works)
 15. [Tests](#tests)
 16. [License](#license)
+
+---
+
+md2ansi turns Markdown into text for the terminal: it reads a file or standard
+input, parses the markup, and prints it the way it should look on screen.
+Headings stand out, lists get their markers, tables line up in columns, code is
+highlighted, LaTeX formulas are drawn with Unicode characters — fractions
+with a bar, roots with an overline, superscripts and subscripts — and block
+diagrams from `mermaid` fences come out as drawings — whatever the
+terminal can do: a sub-pixel image, dots, or line characters.
+
+It is a single executable built from the Rust standard library alone. It needs
+no interpreter, no fonts, and no graphical environment: it works over ssh, in a
+pipeline, inside `less -R`, and in the built-in viewer of Midnight Commander.
+If the terminal cannot do color, md2ansi notices and prints text without escape
+sequences; if it cannot do even that, you still get neatly laid-out text.
+
+![The --tui editor: the source on the left, the live preview on the right](docs/screenshot-tui.png)
 
 ## Why
 
