@@ -1,5 +1,7 @@
 # md2ansi
 
+[![Packaging status: ALT Sisyphus](https://repology.org/badge/version-for-repo/altsisyphus/md2ansi.svg)](https://repology.org/project/md2ansi/versions)
+
 [Русская версия](README.ru.md)
 
 ## Contents
@@ -59,6 +61,9 @@ official example suite on every build, so the behavior is predictable wherever
 the reader already knows Markdown.
 
 ## Installation
+
+On [ALT Linux](https://www.altlinux.org/) the package is in the Sisyphus
+repository: `apt-get update && apt-get install md2ansi`.
 
 Without a compiler — a ready-made binary from the
 [Releases](https://github.com/bkisonka/md2ansi/releases) page: Linux (x86_64

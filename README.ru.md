@@ -1,5 +1,7 @@
 # md2ansi
 
+[![Пакет в ALT Sisyphus](https://repology.org/badge/version-for-repo/altsisyphus/md2ansi.svg)](https://repology.org/project/md2ansi/versions)
+
 [English version](README.md)
 
 ## Содержание
@@ -59,6 +61,9 @@ CommonMark 0.31.2 с таблицами и зачёркиванием из GFM. 
 везде, где Markdown уже знаком читателю.
 
 ## Установка
+
+В [ALT Linux](https://www.altlinux.org/) пакет есть в репозитории Сизиф:
+`apt-get update && apt-get install md2ansi`.
 
 Без компилятора — готовый бинарник со страницы
 [Releases](https://github.com/bkisonka/md2ansi/releases): Linux (x86_64 и arm64,
